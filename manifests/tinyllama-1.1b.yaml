@@ -1,0 +1,8 @@
+# TinyLlama/TinyLlama-1.1B-Chat-v1.0: Llama architecture, 22 layers,
+# grouped-query attention with 4 key/value heads.
+# Takes about 1.2 GB as q8. The tokenizer comes from the checkpoint.
+name: tinyllama-1.1b
+arch: llm-transformer
+checkpoint: TinyLlama/TinyLlama-1.1B-Chat-v1.0
+quant: q8
+max_context: 2048

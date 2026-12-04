@@ -41,5 +41,5 @@ temp/
 # Benchmark results (machine-specific, regenerated per device)
 benchmarks/*.csv
 
-# Generated model checkpoints (regenerate via scripts/make_dummy_manifest.py)
+# Generated model checkpoints (regenerate via scripts/make_synthetic_checkpoint.py)
 checkpoints/

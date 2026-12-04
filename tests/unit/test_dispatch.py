@@ -1,15 +1,15 @@
 """
-Tests for the layer dispatch engine.
+Tests for the memory-aware dispatch engine.
 
 Covers split_layers (contiguous layer range partitioning) and
-plan_dispatch (full shard assignment from a live NodeRegistry).
-Both functions are pure logic with no network or model I/O.
+plan_dispatch (shard assignment sized from memory estimates against a
+live NodeRegistry). Both are pure logic with no network or model I/O.
 """
-
-from unittest.mock import MagicMock
 
 import pytest
 
+from inference.manifest import manifest_from_dict
+from inference.spec import estimate_shard_bytes, spec_from_config
 from orchestrator.dispatch import (
     DispatchError,
     plan_dispatch,
@@ -18,17 +18,16 @@ from orchestrator.dispatch import (
 from orchestrator.node_registry import NodeRegistry
 
 
-def make_registry(*nodes):
+def make_registry(*nodes, ram_mb=3800):
     """
     Build a NodeRegistry pre-populated with the given nodes.
-
-    All nodes are inserted with minimal hardware metadata and end up
-    in AVAILABLE status.
 
     Parameters
     ----------
     *nodes : tuple[str, str, int]
         Each tuple is (node_id, ip_address, inference_port).
+    ram_mb : int or dict
+        Available RAM for every node, or a mapping from node_id to RAM.
 
     Returns
     -------
@@ -40,7 +39,7 @@ def make_registry(*nodes):
         registry.update_node(
             node_id=node_id,
             ip_address=ip,
-            available_ram_mb=3800,
+            available_ram_mb=ram_mb[node_id] if isinstance(ram_mb, dict) else ram_mb,
             total_ram_mb=4096,
             cpu_count=4,
             arch="aarch64",
@@ -51,34 +50,68 @@ def make_registry(*nodes):
     return registry
 
 
-def make_manifest(
-    layers=24, arch="mamba", name="mamba-130m", checkpoint="state-spaces/mamba-130m-hf"
-):
+def mamba_spec(layers=24, hidden=768, vocab=50280, state=16, dt_rank=48):
     """
-    Build a mock manifest with the given attributes.
+    Build a Mamba spec from a minimal config.
 
     Parameters
     ----------
     layers : int
-        Total number of model layers.
-    arch : str
-        Model architecture string.
-    name : str
-        Model name.
-    checkpoint : str
-        HuggingFace repo id or local path to the checkpoint.
+        Layer count.
+    hidden : int
+        Hidden size.
+    vocab : int
+        Vocabulary size.
+    state : int
+        State size.
+    dt_rank : int
+        Time-step rank.
 
     Returns
     -------
-    MagicMock
-        Mock with layers, arch, name, and checkpoint attributes set.
+    ModelSpec
+        The spec.
     """
-    manifest = MagicMock()
-    manifest.layers = layers
-    manifest.arch = arch
-    manifest.name = name
-    manifest.checkpoint = checkpoint
-    return manifest
+    return spec_from_config(
+        {
+            "model_type": "mamba",
+            "hidden_size": hidden,
+            "intermediate_size": 2 * hidden,
+            "num_hidden_layers": layers,
+            "state_size": state,
+            "conv_kernel": 4,
+            "time_step_rank": dt_rank,
+            "vocab_size": vocab,
+        }
+    )
+
+
+def make_manifest(quant="q8", max_context=2048, name="mamba-130m"):
+    """
+    Build a manifest for planning.
+
+    Parameters
+    ----------
+    quant : str
+        Weight quantization.
+    max_context : int
+        Context bound.
+    name : str
+        Model name.
+
+    Returns
+    -------
+    ModelManifest
+        The manifest.
+    """
+    return manifest_from_dict(
+        {
+            "name": name,
+            "checkpoint": "state-spaces/mamba-130m-hf",
+            "quant": quant,
+            "max_context": max_context,
+        }
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -124,134 +157,165 @@ class TestSplitLayers:
 # plan_dispatch
 # ---------------------------------------------------------------------------
 
+NODES = (("a", "10.0.0.1", 50052), ("b", "10.0.0.2", 50052), ("c", "10.0.0.3", 50052))
+
 
 class TestPlanDispatch:
     """
     Tests for the plan_dispatch shard assignment function.
-
-    Nodes are assigned in the order returned by
-    registry.list_nodes(status_filter="available"), which follows
-    insertion order.
     """
 
-    def test_correct_layer_ranges(self):
+    def test_small_model_uses_a_single_node(self):
         """
-        Each assignment receives the correct contiguous layer range.
+        A model that fits one node is not split.
         """
-        registry = make_registry(
-            ("node-0", "192.168.1.10", 50052),
-            ("node-1", "192.168.1.11", 50052),
+        plan = plan_dispatch(make_manifest(), make_registry(*NODES), mamba_spec())
+
+        assert len(plan.assignments) == 1
+        only = plan.assignments[0]
+        assert (only.layer_start, only.layer_end) == (0, 24)
+        assert only.is_first and only.is_last
+        assert only.next_worker_address == ""
+
+    def test_picks_the_node_with_the_most_memory(self):
+        """
+        With several candidates, the freest node takes a single-node plan.
+        """
+        registry = make_registry(*NODES, ram_mb={"a": 1000, "b": 3000, "c": 2000})
+
+        plan = plan_dispatch(make_manifest(), registry, mamba_spec())
+
+        assert plan.assignments[0].node_id == "b"
+
+    def test_splits_across_nodes_when_one_is_too_small(self):
+        """
+        When no single node fits, layers are split over the fewest nodes needed.
+        """
+        spec = mamba_spec(layers=48, hidden=2048, dt_rank=128)
+        need = estimate_shard_bytes(
+            spec, "q8", 0, 48, True, True, 2048, max_sessions=4
+        )["total"]
+        per_node_mb = int(need / 1024 / 1024 * 0.8 / 0.8 * 0.55 / 0.8) + 1
+
+        plan = plan_dispatch(
+            make_manifest(name="m"), make_registry(*NODES, ram_mb=per_node_mb), spec
         )
-        plan = plan_dispatch(make_manifest(layers=24), registry)
 
-        ranges = [(a.layer_start, a.layer_end) for a in plan.assignments]
-        assert ranges == [(0, 12), (12, 24)]
+        assert len(plan.assignments) == 2
+        assert plan.assignments[0].layer_start == 0
+        assert plan.assignments[-1].layer_end == 48
+        assert plan.assignments[0].layer_end == plan.assignments[1].layer_start
 
-    def test_is_first_and_is_last_flags(self):
+    def test_every_shard_fits_its_node(self):
         """
-        First assignment has is_first=True; last has is_last=True.
-        Middle assignments have both False.
+        Estimated shard sizes never exceed 80 percent of the node's free memory.
         """
-        registry = make_registry(
-            ("node-0", "192.168.1.10", 50052),
-            ("node-1", "192.168.1.11", 50052),
-        )
-        plan = plan_dispatch(make_manifest(layers=24), registry)
+        spec = mamba_spec(layers=48, hidden=2048, dt_rank=128)
+        registry = make_registry(*NODES, ram_mb=1200)
 
-        assert plan.assignments[0].is_first is True
-        assert plan.assignments[0].is_last is False
-        assert plan.assignments[-1].is_first is False
-        assert plan.assignments[-1].is_last is True
+        plan = plan_dispatch(make_manifest(), registry, spec)
 
-    def test_next_worker_address_points_to_next_node(self):
+        assert all(a.estimated_mb <= 1200 * 0.8 for a in plan.assignments)
+        covered = sum(a.layer_end - a.layer_start for a in plan.assignments)
+        assert covered == 48
+
+    def test_flags_and_next_addresses_form_a_chain(self):
         """
-        next_worker_address on a non-last assignment is "ip:port" of the
-        immediately following node.
+        First and last flags, and next addresses, link the stages in order.
         """
-        registry = make_registry(
-            ("node-0", "192.168.1.10", 50052),
-            ("node-1", "192.168.1.11", 50053),
-        )
-        plan = plan_dispatch(make_manifest(layers=24), registry)
+        spec = mamba_spec(layers=48, hidden=2048, dt_rank=128)
 
-        assert plan.assignments[0].next_worker_address == "192.168.1.11:50053"
+        plan = plan_dispatch(make_manifest(), make_registry(*NODES, ram_mb=1200), spec)
 
-    def test_last_assignment_has_empty_next_worker_address(self):
-        """
-        The last assignment's next_worker_address is an empty string.
-        """
-        registry = make_registry(
-            ("node-0", "192.168.1.10", 50052),
-            ("node-1", "192.168.1.11", 50053),
-        )
-        plan = plan_dispatch(make_manifest(layers=24), registry)
-
+        assert plan.assignments[0].is_first and not plan.assignments[0].is_last
+        assert plan.assignments[-1].is_last and not plan.assignments[-1].is_first
+        for current, following in zip(plan.assignments, plan.assignments[1:]):
+            assert current.next_worker_address == following.address
         assert plan.assignments[-1].next_worker_address == ""
+
+    def test_rejection_names_required_and_available_memory(self):
+        """
+        When nothing fits, the error states both figures.
+        """
+        spec = mamba_spec(layers=48, hidden=2048, dt_rank=128)
+
+        with pytest.raises(
+            DispatchError, match=r"needs about \d+ MB .* offer about \d+ MB"
+        ):
+            plan_dispatch(make_manifest(), make_registry(*NODES, ram_mb=100), spec)
+
+    def test_rejection_suggests_a_smaller_quantization(self):
+        """
+        If a lower quantization would fit, the error says so.
+        """
+        spec = mamba_spec(layers=48, hidden=2048, dt_rank=128)
+        q8 = estimate_shard_bytes(spec, "q8", 0, 48, True, True, 2048, max_sessions=4)[
+            "total"
+        ]
+        q4 = estimate_shard_bytes(spec, "q4", 0, 48, True, True, 2048, max_sessions=4)[
+            "total"
+        ]
+        ram_mb = int((q8 + q4) / 2 / 1024 / 1024 / 0.8)
+        registry = make_registry(("a", "10.0.0.1", 50052), ram_mb=ram_mb)
+
+        with pytest.raises(DispatchError, match="'q4' needs about"):
+            plan_dispatch(make_manifest(), registry, spec)
 
     def test_raises_with_empty_registry(self):
         """
-        Raises DispatchError when the registry has no available nodes.
+        Raises DispatchError when no node is available.
         """
-        with pytest.raises(DispatchError, match="no available"):
-            plan_dispatch(make_manifest(layers=24), NodeRegistry())
+        with pytest.raises(DispatchError, match="no available nodes"):
+            plan_dispatch(make_manifest(), NodeRegistry(), mamba_spec())
 
-    def test_uses_all_available_nodes(self):
+    def test_unavailable_nodes_are_skipped(self):
         """
-        plan_dispatch produces exactly one assignment per available node.
+        Nodes marked unavailable never receive a shard.
         """
-        registry = make_registry(
-            ("node-0", "192.168.1.10", 50052),
-            ("node-1", "192.168.1.11", 50052),
-            ("node-2", "192.168.1.12", 50052),
-        )
-        plan = plan_dispatch(make_manifest(layers=24), registry)
+        registry = make_registry(*NODES, ram_mb={"a": 3000, "b": 3800, "c": 3000})
+        registry._nodes["b"].status = "unavailable"
 
-        assert len(plan.assignments) == 3
+        plan = plan_dispatch(make_manifest(), registry, mamba_spec())
 
-    def test_single_node_is_both_first_and_last(self):
-        """
-        With a single node, is_first and is_last are both True and
-        next_worker_address is empty.
-        """
-        registry = make_registry(("node-0", "192.168.1.10", 50052))
-        plan = plan_dispatch(make_manifest(layers=24), registry)
-
-        assert len(plan.assignments) == 1
-        assert plan.assignments[0].is_first is True
-        assert plan.assignments[0].is_last is True
-        assert plan.assignments[0].next_worker_address == ""
-
-    def test_middle_node_has_no_first_or_last_flag(self):
-        """
-        A middle assignment has is_first=False and is_last=False.
-        """
-        registry = make_registry(
-            ("node-0", "192.168.1.10", 50052),
-            ("node-1", "192.168.1.11", 50052),
-            ("node-2", "192.168.1.12", 50052),
-        )
-        plan = plan_dispatch(make_manifest(layers=24), registry)
-
-        assert plan.assignments[1].is_first is False
-        assert plan.assignments[1].is_last is False
+        assert plan.assignments[0].node_id != "b"
 
     def test_plan_carries_manifest_metadata(self):
         """
-        DispatchPlan stores arch, model_name, checkpoint, and
-        total_layers from the manifest.
+        The plan records model name, checkpoint, quantization and context.
         """
-        registry = make_registry(("node-0", "192.168.1.10", 50052))
         plan = plan_dispatch(
-            make_manifest(
-                layers=24,
-                arch="mamba",
-                name="mamba-130m",
-                checkpoint="state-spaces/mamba-130m-hf",
-            ),
-            registry,
+            make_manifest(quant="q4", max_context=512),
+            make_registry(*NODES),
+            mamba_spec(),
         )
 
-        assert plan.arch == "mamba"
         assert plan.model_name == "mamba-130m"
-        assert plan.total_layers == 24
         assert plan.checkpoint == "state-spaces/mamba-130m-hf"
+        assert (plan.arch, plan.total_layers, plan.quant, plan.max_context) == (
+            "mamba",
+            24,
+            "q4",
+            512,
+        )
+
+    def test_context_is_capped_by_the_model(self):
+        """
+        A transformer's own context limit bounds the plan.
+        """
+        spec = spec_from_config(
+            {
+                "model_type": "llama",
+                "hidden_size": 64,
+                "intermediate_size": 192,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "vocab_size": 100,
+                "max_position_embeddings": 256,
+            }
+        )
+
+        plan = plan_dispatch(
+            make_manifest(max_context=2048), make_registry(*NODES), spec
+        )
+
+        assert plan.max_context == 256

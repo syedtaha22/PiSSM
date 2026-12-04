@@ -1,357 +1,432 @@
 // inference.proto
 //
-// Defines the gRPC service and messages for model loading, inference
-// execution, and pipeline result delivery in PiSSM. The orchestrator
-// calls LoadShard to tell workers which tensors their assigned layer
-// slice needs and where to fetch them from, RunShard to trigger
-// inference (fire-and-forward), and UnloadShard to release memory.
-// Activation tensors passed between shards during RunShard are
-// serialized as raw bytes with shape and dtype sent separately - no
-// pickle.
+// Wire protocol for model loading and pipeline execution in PiSSM.
 //
-// The circular pipeline topology is: orchestrator fires RunShard at
-// the first worker; each non-last worker forwards activations to the
-// next; the last worker calls PipelineCallbackService.DeliverResult
-// directly back on the orchestrator. LoadShard follows the same
-// callback shape: it returns immediately, and each worker calls
-// PipelineCallbackService.ReportShardReady once its background
-// download-and-build finishes.
+// The orchestrator calls LoadShard on every worker in a dispatch plan.
+// Each worker builds its slice of the model in the background and reports
+// the outcome through PipelineCallbackService.ReportShardReady.
+//
+// A generation is a session. The orchestrator sends the prompt to the
+// first worker (PREFILL), then one token at a time (DECODE). Each worker
+// runs its layers and forwards the activations to the next worker. The
+// last worker samples the next token itself, so only a token id travels
+// back, never logits. The result is delivered to the orchestrator through
+// PipelineCallbackService.DeliverResult, or inline in the RunShard
+// response when a single worker owns the whole model.
+//
+// Failures on any hop are delivered to the orchestrator as a StepResult
+// with ok set to false, so a failed step does not wait for a timeout.
 
 syntax = "proto3";
 
 package pissm;
 
-// Model loading and inference execution on worker nodes.
-// The orchestrator calls these RPCs to instruct workers to load their
-// assigned model shard, run forward passes, forward activations to the
-// next worker in the pipeline, and release memory. Workers also expose
-// Ping for network benchmarking.
+// Execution of model shards on worker nodes.
 service InferenceService {
-  // Instructs a worker to load a model shard. tensor_locations names
-  // which tensors this shard owns and which checkpoint file each lives
-  // in. LoadShard returns as soon as the metadata is accepted - the
-  // worker fetches its files and materializes the shard on a
-  // background thread, then calls PipelineCallbackService.
-  // ReportShardReady with the outcome. Holds the shard resident until
-  // UnloadShard is called.
+  // Accepts a shard assignment and starts building it in the background.
+  // The outcome arrives through PipelineCallbackService.ReportShardReady.
   rpc LoadShard (LoadShardRequest) returns (LoadShardResponse);
 
-  // Triggers a forward pass on the worker's loaded shard. The worker
-  // runs its layers, appends its execution time to node_latencies_ms,
-  // and either forwards the output to the next worker (if
-  // next_worker_address was set at LoadShard time) or calls
-  // DeliverResult on the orchestrator (if this is the last shard).
-  // Returns immediately with an acknowledgement - the result arrives
-  // asynchronously via DeliverResult.
+  // Runs one pipeline step on this worker's shard. Returns once the step
+  // is accepted. The result is delivered later, except for a worker that
+  // owns the whole model and was given no callback address, which returns
+  // it inline.
   rpc RunShard (RunShardRequest) returns (RunShardResponse);
 
-  // Releases a loaded shard from worker memory. Frees the model and
-  // tokenizer references and triggers garbage collection.
+  // Runs a whole generation on this worker, which must own the first shard, and
+  // streams the tokens back. The worker drives the pipeline itself, so no round
+  // trip to the orchestrator is needed per token, and it may draft several tokens
+  // ahead and verify them in one pass (speculative decoding).
+  rpc Generate (GenerateRequest) returns (stream GenerateEvent);
+
+  // Releases the state of one session on this worker and on the workers after it.
+  rpc EndSession (EndSessionRequest) returns (EndSessionResponse);
+
+  // Releases a loaded shard and all of its sessions.
   rpc UnloadShard (UnloadShardRequest) returns (UnloadShardResponse);
 
-  // Echoes back an arbitrary payload for network latency and throughput
-  // benchmarking. Used by benchmark_network.py to characterize the
-  // inter-node communication overhead before profiling inference.
+  // Reports load, memory and session counts for monitoring.
+  rpc Health (HealthRequest) returns (HealthResponse);
+
+  // Echoes a payload for latency and bandwidth measurement.
   rpc Ping (PingRequest) returns (PingResponse);
 }
 
-// Implemented by the orchestrator to receive inference results from the
-// last node in a pipeline. Workers call DeliverResult instead of
-// returning results back through the call chain, keeping the data
-// flow circular: orchestrator -> node0 -> node1 -> orchestrator.
+// Implemented by the orchestrator to receive results and load outcomes.
 service PipelineCallbackService {
-  // Called by the last pipeline worker once its forward pass completes.
-  // Carries the final output tensor and the accumulated per-node timing
-  // and memory data collected as the request traversed the pipeline.
+  // Delivers the outcome of one pipeline step from the last worker, or an
+  // error from whichever worker failed.
   rpc DeliverResult (DeliverResultRequest) returns (DeliverResultResponse);
 
-  // Called by a worker once its background LoadShard download-and-build
-  // has finished, successfully or not. The orchestrator waits for this
-  // from every worker in a dispatch plan before treating the model as
-  // ready or sending the first RunShard, so no worker starts pipeline
-  // execution against a peer that hasn't finished loading.
+  // Reports the outcome of a background LoadShard.
   rpc ReportShardReady (ShardReadyRequest) returns (ShardReadyResponse);
 }
 
-// Request to load a model shard into worker memory.
+// Element type of a transported tensor.
+enum DType {
+  DTYPE_F32 = 0;
+  DTYPE_F16 = 1;
+  DTYPE_I32 = 2;
+}
+
+// A dense tensor in row-major order, little-endian.
+message Tensor {
+  DType dtype = 1;
+
+  repeated int64 shape = 2;
+
+  // Raw element bytes. Length must equal the product of shape times the
+  // element size.
+  bytes data = 3;
+
+  // CRC-32 of data, checked by the receiver to detect corruption.
+  fixed32 crc32 = 4;
+}
+
+// Token selection settings, applied by the worker that owns the language
+// model head.
+message SamplingParams {
+  // Zero selects the most likely token.
+  float temperature = 1;
+
+  // Keep only the k most likely tokens. Zero disables.
+  int32 top_k = 2;
+
+  // Nucleus threshold in (0, 1]. One disables.
+  float top_p = 3;
+
+  // Drop tokens below this fraction of the best probability.
+  float min_p = 4;
+
+  // Values above one discourage tokens already generated.
+  float repetition_penalty = 5;
+
+  // Generator seed. Zero selects a fixed default.
+  uint64 seed = 6;
+}
+
+// SHA-256 digest a weight file must match before it is used.
+message FileDigest {
+  string filename = 1;
+
+  string sha256 = 2;
+}
+
 message LoadShardRequest {
-  // The model's registered name from the manifest.
   string model_name = 1;
 
-  // HuggingFace model ID (e.g. "state-spaces/mamba-130m-hf") or local
-  // filesystem path to the checkpoint. The worker resolves this itself
-  // to fetch the checkpoint file(s) named in tensor_locations.
+  // Local directory or Hugging Face repo id holding the weights.
   string checkpoint = 2;
 
-  // First layer index assigned to this shard (inclusive).
+  // The model's config.json, so the worker builds exactly the
+  // architecture the orchestrator planned.
+  bytes config_json = 3;
+
+  // First layer owned by this shard (inclusive).
   int32 layer_start = 4;
 
-  // Last layer index assigned to this shard (exclusive).
+  // Last layer owned by this shard (exclusive).
   int32 layer_end = 5;
 
-  // Model architecture string: "mamba", "s4", or "llm-transformer".
-  string arch = 6;
+  // Weight storage: "f32", "f16", "q8" or "q4".
+  string quant = 6;
 
-  // Address of the next worker in the pipeline (host:port). Empty
-  // string for the last shard. Set by the orchestrator at LoadShard
-  // time so the worker knows where to forward activations without
-  // the orchestrator being in the forwarding path.
-  string next_worker_address = 7;
+  // Longest sequence a session may reach.
+  int32 max_context = 7;
 
-  // Total number of layers in the full model (not just this shard).
-  // Used to determine whether this shard is first (receives token IDs)
-  // or last (produces logits) in the pipeline.
-  int32 total_layers = 8;
+  // Most sessions this shard may hold at once.
+  int32 max_sessions = 8;
 
-  // Every tensor this shard owns: its parameter name, where it lives
-  // in the checkpoint, and its shape/dtype. Computed by the
-  // orchestrator from the checkpoint's safetensors header/index. The
-  // worker uses this to know which checkpoint file(s) to fetch and
-  // which tensor to pull out of each for every parameter it needs to
-  // build.
-  repeated TensorLocation tensor_locations = 9;
+  // Address of the next worker (host:port), empty for the last shard.
+  string next_worker_address = 9;
 
-  // HuggingFace model configuration JSON (config.to_json_string()).
-  // Workers use this to construct the shard module's architecture
-  // (layer count, hidden size, etc.) directly for its layer range,
-  // before loading the tensors named in tensor_locations into it.
-  bytes model_config_json = 10;
+  // Address of the orchestrator's PipelineCallbackService.
+  string orchestrator_callback_address = 10;
 
-  // Address of the orchestrator's PipelineCallbackService (host:port).
-  // The worker calls ReportShardReady here once its background
-  // download-and-build finishes, successfully or not.
-  string orchestrator_callback_address = 11;
+  // Element type for activations sent to the next worker.
+  DType wire_dtype = 11;
+
+  // Digests that weight files must match.
+  repeated FileDigest file_digests = 12;
 }
 
-// Identifies a single tensor this shard needs and where to get it.
-message TensorLocation {
-  // The parameter name within the shard module, e.g. "lm_head.weight".
-  // Matches source_name except for tied weights (e.g. Mamba's
-  // lm_head, tied to the input embedding), where the shard has no
-  // storage of its own for dest_name and must load it from
-  // source_name's tensor instead.
-  string dest_name = 1;
-
-  // The tensor's name within the checkpoint's own weight map, e.g.
-  // "backbone.embeddings.weight". This is the key passed to
-  // safetensors' get_tensor() when reading source_file.
-  string source_name = 2;
-
-  // The checkpoint file this tensor lives in, e.g. "model.safetensors"
-  // or "model-00001-of-00002.safetensors". A shard's tensors may span
-  // multiple files; the worker fetches each distinct file only once.
-  string source_file = 3;
-
-  // The tensor's dtype as reported by the safetensors header, e.g.
-  // "F32". Informational - the worker infers dtype from the loaded
-  // tensor itself, not this field, but it's useful for debugging and
-  // for validating a fetched tensor matches what was planned.
-  string dtype = 4;
-
-  // The tensor's shape as reported by the safetensors header.
-  repeated int64 shape = 5;
-}
-
-// Response after accepting a LoadShard request.
 message LoadShardResponse {
-  // True if the request was accepted and the background download-and-
-  // build started. Does NOT mean the shard has finished loading - that
-  // outcome arrives later via PipelineCallbackService.ReportShardReady.
-  // False only for a request rejected outright (e.g. a model of this
-  // name is already loaded or already loading).
-  bool success = 1;
+  // True if the assignment was accepted and loading started or the shard
+  // is already loaded with the same assignment.
+  bool accepted = 1;
 
-  // Error description if success is false, empty otherwise.
   string error_message = 2;
-
-  // Unused when success is true (the shard hasn't finished loading
-  // yet - see ShardReadyRequest for the real figures). Present for
-  // wire-format symmetry with ShardReadyRequest.
-  uint32 memory_used_mb = 3;
-
-  // Unused when success is true, for the same reason as memory_used_mb.
-  int32 layers_loaded = 4;
 }
 
-// Request to run inference on a loaded model shard.
+enum StepKind {
+  // Starts a new session with the full prompt.
+  STEP_PREFILL = 0;
+
+  // Continues an existing session with a few new tokens, such as one sampled
+  // token and a drafted run. Rejected while another step of the session runs.
+  STEP_DECODE = 1;
+
+  // Continues an existing session with more prompt tokens. Queued behind the
+  // session's earlier steps, so the chunks of one prompt can follow each other
+  // through the pipeline.
+  STEP_EXTEND = 2;
+}
+
 message RunShardRequest {
-  // Which loaded model to run against.
   string model_name = 1;
 
-  // Serialized input tensor as raw bytes. For the first shard this is
-  // the tokenized input_ids. For intermediate shards this is the
-  // hidden states forwarded from the previous node.
-  bytes input_tensor = 2;
+  // Identifies the generation. Created by a PREFILL step, freed by
+  // EndSession or after an idle timeout.
+  string session_id = 2;
 
-  // Shape of the input tensor, e.g. [1, 128] for a batch of 128 tokens.
-  repeated int64 input_shape = 3;
+  // Identifies this step, so the orchestrator can match its result.
+  string request_id = 3;
 
-  // Dtype of the input tensor as a string, e.g. "torch.int64" for
-  // token IDs or "torch.float32" for activations.
-  string input_dtype = 4;
+  StepKind kind = 4;
 
-  // Maximum number of new tokens to generate. Only used when
-  // generate_mode is true. Set to 0 for a single forward pass.
-  int32 max_new_tokens = 5;
+  // Token ids (I32) for the first shard, hidden states otherwise.
+  Tensor input = 5;
 
-  // True for autoregressive generation (token-by-token output).
-  // False for a single forward pass returning logits or activations.
-  bool generate_mode = 6;
+  SamplingParams sampling = 6;
 
-  // Unique identifier for this inference request. Each worker forwards
-  // this unchanged so the orchestrator can correlate the DeliverResult
-  // callback with the original run call.
-  string request_id = 7;
+  // Address of the orchestrator's PipelineCallbackService. Empty on a
+  // single-worker plan requests the result inline.
+  string orchestrator_callback_address = 7;
 
-  // Address of the orchestrator's PipelineCallbackService (host:port).
-  // Forwarded unchanged through the pipeline. The last worker uses this
-  // to call DeliverResult directly back on the orchestrator.
-  string orchestrator_callback_address = 8;
+  // Absolute deadline in Unix milliseconds. Work past it is dropped.
+  int64 deadline_unix_ms = 8;
 
-  // Accumulated per-node forward-pass latency in milliseconds, in
-  // pipeline order. Each worker appends its own compute time before
-  // forwarding to the next. The orchestrator uses the final list to
-  // derive per-node breakdown and total communication overhead.
+  // Per-node compute time in milliseconds, appended by each worker.
   repeated float node_latencies_ms = 9;
 
-  // Accumulated per-node peak memory usage in megabytes, in pipeline
-  // order. Each worker appends its own peak RSS before forwarding.
+  // Per-node resident memory in megabytes, appended by each worker.
   repeated uint32 node_peak_memory_mb = 10;
 
-  // True when this call starts a brand-new generation for model_name:
-  // the worker must discard any previous cache and build a fresh one
-  // before running input_tensor, which in this case is the FULL
-  // prompt (or, for non-first shards, hidden states for the whole
-  // prompt). False for a continuation/decode step: the worker reuses
-  // its existing cache and input_tensor is only the single newest
-  // token (first shard) or single newest hidden-state timestep (later
-  // shards). Forwarded unchanged through the pipeline exactly like
-  // request_id, so every hop makes the same reset/reuse decision for
-  // a given step.
-  bool reset_cache = 11;
+  // Context bound for a new session. Used by PREFILL only.
+  int32 max_context = 11;
+
+  // Trailing positions the last worker samples. Zero means one. Verifying a
+  // drafted run of tokens needs one sampled token per input token.
+  int32 n_sample = 13;
+
+  // Keep per-token state so the step can later be rolled back to a prefix.
+  bool capture = 14;
+
+  // Before running this step, roll the previous captured step back to its
+  // first commit_keep tokens. Zero leaves the state as that step left it.
+  int32 commit_keep = 15;
+
+  // More prompt chunks of this session follow. The last worker only advances the
+  // session and delivers nothing unless the step failed.
+  bool more = 16;
+
+  // A PREFILL step may start from the saved state of an earlier generation instead of
+  // an empty session. The input then holds only the tokens after the first reuse_len.
+  // The step fails with the error "snapshot-miss" if this worker no longer has it.
+  string reuse_key = 17;
+
+  int32 reuse_len = 18;
+
+  // Token ids this step adds to the sequence, set by the first worker
+  // when it forwards the step. The last worker needs them for the
+  // repetition penalty, because only the first worker receives token ids.
+  repeated int32 new_tokens = 12;
 }
 
-// Response from running inference on a loaded model shard.
-message RunShardResponse {
-  // True if the inference succeeded.
-  bool success = 1;
+// The outcome of one pipeline step.
+message StepResult {
+  bool ok = 1;
 
-  // Error description if success is false, empty otherwise.
   string error_message = 2;
 
-  // Serialized output tensor as raw bytes. In generate mode this is
-  // the generated token IDs. In forward-pass mode this is the logits
-  // or intermediate activations.
-  bytes output_tensor = 3;
+  // The last token sampled by the last worker.
+  int32 token_id = 3;
 
-  // Shape of the output tensor.
-  repeated int64 output_shape = 4;
+  // Every token sampled by the last worker, one per sampled position, oldest first.
+  repeated int32 tokens = 6;
 
-  // Dtype of the output tensor as a string.
-  string output_dtype = 5;
+  repeated float node_latencies_ms = 4;
 
-  // Forward pass or generation latency in milliseconds.
-  float latency_ms = 6;
-
-  // Peak process memory usage during inference in megabytes.
-  uint32 peak_memory_mb = 7;
+  repeated uint32 node_peak_memory_mb = 5;
 }
 
-// Request to unload a model from worker memory.
-message UnloadShardRequest {
-  // The model name to unload.
+message GenerateRequest {
   string model_name = 1;
+
+  string session_id = 2;
+
+  // Prompt token ids.
+  repeated int32 prompt_ids = 3;
+
+  SamplingParams sampling = 4;
+
+  int32 max_new_tokens = 5;
+
+  // Token ids that end generation. The stop token is not returned.
+  repeated int32 stop_token_ids = 6;
+
+  // Absolute deadline in Unix milliseconds.
+  int64 deadline_unix_ms = 7;
+
+  // Context bound for the session.
+  int32 max_context = 8;
+
+  // Start from the saved state of an earlier generation that shares a prefix with this
+  // prompt, and save the state of this one when it ends.
+  bool prefix_cache = 11;
+
+  // Most tokens to draft ahead per step. Zero disables speculative decoding.
+  int32 speculate_k = 9;
+
+  // Address (host:port) of this worker's own PipelineCallbackService, which the last
+  // worker reports to when the model spans several workers. Unused on a single worker.
+  string callback_address = 10;
 }
 
-// Response after unloading a model.
-message UnloadShardResponse {
-  // True if the model was found and unloaded.
-  bool success = 1;
+// One piece of a generation stream.
+message GenerateEvent {
+  // Newly generated tokens, in order.
+  repeated int32 tokens = 1;
 
-  // Approximate memory freed in megabytes.
-  uint32 memory_freed_mb = 2;
+  // True on the last event of the stream.
+  bool done = 2;
+
+  // Set on the last event when the generation failed.
+  string error_message = 3;
+
+  // Per-node compute time of the step that produced these tokens, in milliseconds.
+  repeated float node_latencies_ms = 4;
+
+  // Per-node resident memory of that step, in megabytes.
+  repeated uint32 node_peak_memory_mb = 5;
+
+  // Tokens drafted and tokens accepted since the stream started, set on the last event.
+  int32 drafted = 6;
+
+  int32 accepted = 7;
+
+  // Prompt tokens that were not processed because a saved state covered them, set on the
+  // last event.
+  int32 reused_tokens = 8;
 }
 
-// Request for the Ping RPC. Carries an arbitrary payload used by
-// benchmark_network.py to measure round-trip latency and throughput
-// at several payload sizes.
-message PingRequest {
-  // Arbitrary byte payload. The worker echoes it back unchanged.
-  // Vary the size to measure both latency (small) and bandwidth (large).
-  bytes payload = 1;
+message RunShardResponse {
+  // True if the step was accepted for execution.
+  bool accepted = 1;
+
+  string error_message = 2;
+
+  // Set when the result is returned inline.
+  StepResult result = 3;
 }
 
-// Response from the Ping RPC. Echoes the payload unchanged.
-message PingResponse {
-  // The same payload from PingRequest, returned without modification.
-  bytes payload = 1;
-}
-
-// Delivered by the last pipeline worker to the orchestrator's
-// PipelineCallbackService once its forward pass completes.
 message DeliverResultRequest {
-  // Matches the request_id from the RunShardRequest that started this
-  // pipeline. Used by the orchestrator to correlate the result with
-  // the waiting run_forward() call.
   string request_id = 1;
 
-  // Serialized output tensor from the last shard as raw bytes.
-  // For text models this is logits; for generation it is token IDs.
-  bytes output_tensor = 2;
-
-  // Shape of the output tensor.
-  repeated int64 output_shape = 3;
-
-  // Dtype of the output tensor as a string.
-  string output_dtype = 4;
-
-  // Per-node forward-pass latency in milliseconds, accumulated across
-  // all pipeline stages in order. Length equals the number of workers.
-  repeated float node_latencies_ms = 5;
-
-  // Per-node peak memory usage in megabytes, accumulated in the same
-  // order as node_latencies_ms.
-  repeated uint32 node_peak_memory_mb = 6;
+  StepResult result = 2;
 }
 
-// Acknowledgement returned by the orchestrator after receiving the
-// pipeline result. Signals the worker that delivery was accepted.
 message DeliverResultResponse {
-  // True if the orchestrator successfully matched the request_id and
-  // stored the result.
   bool acknowledged = 1;
 }
 
-// Sent by a worker to PipelineCallbackService.ReportShardReady once its
-// background LoadShard download-and-build has finished.
-message ShardReadyRequest {
-  // The model name from the LoadShardRequest that triggered this load.
+message EndSessionRequest {
   string model_name = 1;
 
-  // This worker's node ID, so the orchestrator can tell which
-  // assignment in the dispatch plan this report corresponds to (several
-  // workers may be loading the same model_name concurrently).
+  string session_id = 2;
+
+  // Keep a copy of the session's state under this key before releasing it, so a later
+  // generation with the same token prefix can start from it. Empty keeps nothing.
+  string snapshot_key = 3;
+
+  // Roll the session's last captured step back to its first commit_keep tokens before
+  // the copy is taken. Zero leaves the state as it is.
+  int32 commit_keep = 4;
+
+  // Tokens the state has consumed, which the copy must match.
+  int32 snapshot_tokens = 5;
+}
+
+message EndSessionResponse {
+  bool found = 1;
+}
+
+message UnloadShardRequest {
+  string model_name = 1;
+}
+
+message UnloadShardResponse {
+  bool success = 1;
+
+  uint32 memory_freed_mb = 2;
+}
+
+message HealthRequest {}
+
+message ModelHealth {
+  string model_name = 1;
+
+  // One of "loading", "ready", "error".
+  string state = 2;
+
+  string error_message = 3;
+
+  int32 layer_start = 4;
+
+  int32 layer_end = 5;
+
+  uint32 weights_mb = 6;
+
+  int32 sessions = 7;
+
+  int32 max_sessions = 8;
+
+  uint64 steps_total = 9;
+
+  uint64 tokens_total = 10;
+}
+
+message HealthResponse {
+  string node_id = 1;
+
+  uint32 rss_mb = 2;
+
+  uint32 available_ram_mb = 3;
+
+  uint32 uptime_s = 4;
+
+  // Kernel set the engine was compiled with, for example "neon+dotprod".
+  string engine = 5;
+
+  int32 threads = 6;
+
+  repeated ModelHealth models = 7;
+}
+
+message PingRequest {
+  bytes payload = 1;
+}
+
+message PingResponse {
+  bytes payload = 1;
+}
+
+// Sent by a worker once its background LoadShard has finished.
+message ShardReadyRequest {
+  string model_name = 1;
+
   string node_id = 2;
 
-  // True if the shard was built and loaded successfully.
   bool success = 3;
 
-  // Error description if success is false, empty otherwise.
   string error_message = 4;
 
-  // Approximate memory consumed by the loaded shard in megabytes.
-  // Meaningful only when success is true.
+  // Bytes held by the loaded weights, in megabytes.
   uint32 memory_used_mb = 5;
 
-  // Number of model layers actually loaded. Meaningful only when
-  // success is true.
   int32 layers_loaded = 6;
 }
 
-// Acknowledgement returned by the orchestrator after receiving a
-// ShardReadyRequest.
 message ShardReadyResponse {
-  // True if the orchestrator successfully matched the model_name and
-  // node_id to a pending load and recorded the outcome.
   bool acknowledged = 1;
 }

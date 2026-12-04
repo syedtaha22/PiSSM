@@ -1,621 +1,579 @@
 """
-Pipeline coordinator for circular pipeline-parallel inference.
+Pipeline execution from the orchestrator's side.
 
-ResultStore holds per-request futures that the last worker resolves via
-DeliverResult, and (under a "shard:{model_name}:{node_id}" namespaced
-key) per-shard load outcomes that a worker resolves via ReportShardReady.
-PipelineCallbackServicer is the gRPC handler that bridges both incoming
-RPCs to the ResultStore. PipelineRunner orchestrates LoadShard (dispatch
-metadata to every worker, then wait for every worker's ReportShardReady),
-the initial RunShard fire-and-forward, and UnloadShard across all
-workers in a DispatchPlan.
+PipelineRunner loads a dispatch plan onto its workers and drives
+generation: the prompt goes to the first worker, each following token is
+one small step, and the last worker's sampled token comes back through
+PipelineCallbackService (or inline for a one-worker plan). Several
+generations may run at once, each as its own session. A failure on any
+hop, or a worker that stops heartbeating, aborts the generation at once
+and frees its state on every node.
 """
 
 import logging
+import secrets
 import threading
+import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 
 import grpc
-import torch
-from tqdm import tqdm
 
-from inference.tensor_utils import deserialize_tensor, serialize_tensor
-from orchestrator.worker_client import WorkerClient
-from proto.generated import inference_pb2, inference_pb2_grpc
+from cluster import tensors
+from cluster.channels import ChannelPool
+from cluster.results import LIVENESS_POLL_S, ResultStore
+from inference.runtime import SamplingParams
+from orchestrator.dispatch import DispatchPlan
+from orchestrator.node_registry import NodeRegistry
+from proto.generated import inference_pb2 as pb
+from proto.generated import inference_pb2_grpc
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_STEP_TIMEOUT_S = 60.0
+DEFAULT_LOAD_TIMEOUT_S = 900.0
+# A board that is reading and writing a large shard can stall long enough to miss
+# heartbeats, so a loading worker is only given up after being silent for this long.
+LOAD_STALL_GRACE_S = 120.0
 
 
 class PipelineError(Exception):
     """
-    Raised when a worker rejects or fails a pipeline load/run request.
+    Raised when a pipeline step or load fails.
     """
 
 
 @dataclass
 class ShardReadyResult:
     """
-    Outcome of a single worker's background LoadShard download-and-build.
+    A worker's report of how its shard load ended.
 
     Parameters
     ----------
+    node_id : str
+        The reporting worker.
     success : bool
-        True if the shard was built and loaded successfully.
+        True if the shard loaded.
     error_message : str
-        Error description if not success, empty otherwise.
+        Failure description, empty on success.
     memory_used_mb : int
-        Approximate memory consumed by the loaded shard.
+        Weight memory held by the shard.
     layers_loaded : int
-        Number of model layers loaded.
+        Number of layers loaded.
     """
 
+    node_id: str
     success: bool
-    error_message: str
-    memory_used_mb: int
-    layers_loaded: int
+    error_message: str = ""
+    memory_used_mb: int = 0
+    layers_loaded: int = 0
 
 
 @dataclass
-class PipelineResult:
+class GenerationParams:
     """
-    Result of a single pipeline forward pass.
+    Settings for one generation.
 
     Parameters
     ----------
-    output_tensor : torch.Tensor
-        The final output tensor produced by the last shard.
-    node_latencies_ms : list[float]
-        Per-node compute times in milliseconds, one entry per worker in
-        pipeline order.
-    node_peak_memory_mb : list[int]
-        Per-node peak RSS memory in megabytes, one entry per worker.
+    max_new_tokens : int
+        Most tokens to generate.
+    sampling : SamplingParams
+        Token selection settings.
+    stop_token_ids : tuple[int, ...]
+        Token ids that end generation. The stop token is not yielded.
+    timeout_s : float
+        Overall time budget for the whole generation.
+    speculate_k : int
+        Most tokens to draft ahead per step, zero to disable.
+    prefix_cache : bool
+        Start from the saved state of an earlier generation that shares a prefix with the
+        prompt, and save the state of this one. Chat conversations that resend their history
+        then skip processing it again.
     """
 
-    output_tensor: torch.Tensor
-    node_latencies_ms: list
-    node_peak_memory_mb: list
-
-
-@dataclass
-class GenerationResult:
-    """
-    Result of a full autoregressive generation via PipelineRunner.generate().
-
-    Parameters
-    ----------
-    output_ids : torch.Tensor
-        Token ids of shape (1, prompt_len + max_new_tokens): the original
-        prompt followed by every generated token.
-    step_results : list[PipelineResult]
-        One PipelineResult per generated token, in generation order.
-    """
-
-    output_ids: torch.Tensor
-    step_results: list
+    max_new_tokens: int = 64
+    sampling: SamplingParams = field(default_factory=SamplingParams)
+    stop_token_ids: tuple = ()
+    timeout_s: float = 300.0
+    speculate_k: int = 4
+    prefix_cache: bool = True
 
 
 @dataclass
 class GenerationStep:
     """
-    One generated token, produced by PipelineRunner.generate_stream().
+    One generated token and its timing.
 
     Parameters
     ----------
-    token_id : torch.Tensor
-        The newly generated token id, shape (1, 1).
-    step_result : PipelineResult
-        The pipeline result that produced this token.
+    token_id : int
+        The sampled token.
+    step_ms : float
+        Wall time of the step as seen by the orchestrator.
+    node_latencies_ms : list[float]
+        Compute time per pipeline stage.
+    node_peak_memory_mb : list[int]
+        Resident memory per stage.
     """
 
-    token_id: torch.Tensor
-    step_result: PipelineResult
-
-
-class ResultStore:
-    """
-    Thread-safe slot map for correlating pipeline requests to results.
-
-    The orchestrator creates a slot before firing RunShard, then waits
-    on it. The PipelineCallbackServicer delivers the result when the
-    last worker calls DeliverResult.
-    """
-
-    def __init__(self) -> None:
-        self._slots: dict = {}
-        self._lock = threading.Lock()
-
-    def create_slot(self, request_id: str) -> threading.Event:
-        """
-        Reserve a slot for the given request_id.
-
-        Parameters
-        ----------
-        request_id : str
-            Unique identifier for the pipeline request.
-
-        Returns
-        -------
-        threading.Event
-            The event that fires when the result is delivered.
-        """
-        event = threading.Event()
-        with self._lock:
-            self._slots[request_id] = (event, None)
-        return event
-
-    def deliver(self, request_id: str, result: PipelineResult) -> bool:
-        """
-        Store the result and signal the waiting thread.
-
-        Parameters
-        ----------
-        request_id : str
-            The request to resolve.
-        result : PipelineResult
-            The result to store.
-
-        Returns
-        -------
-        bool
-            True if the slot existed, False if it was not found (e.g.
-            already timed out).
-        """
-        with self._lock:
-            if request_id not in self._slots:
-                return False
-            event, _ = self._slots[request_id]
-            self._slots[request_id] = (event, result)
-        event.set()
-        return True
-
-    def wait(self, request_id: str, timeout_s: float) -> PipelineResult:
-        """
-        Block until the result is delivered or the timeout expires.
-
-        Parameters
-        ----------
-        request_id : str
-            The request to wait for.
-        timeout_s : float
-            Maximum seconds to wait.
-
-        Returns
-        -------
-        PipelineResult
-            The delivered result.
-
-        Raises
-        ------
-        TimeoutError
-            If no result arrives before timeout_s.
-        """
-        with self._lock:
-            slot = self._slots.get(request_id)
-        if slot is None:
-            raise KeyError(f"No slot for request_id '{request_id}'")
-
-        event = slot[0]
-        fired = event.wait(timeout=timeout_s)
-
-        with self._lock:
-            _, result = self._slots.pop(request_id, (None, None))
-
-        if not fired:
-            raise TimeoutError(f"Timed out waiting for pipeline result '{request_id}'")
-        return result
+    token_id: int
+    step_ms: float
+    node_latencies_ms: list
+    node_peak_memory_mb: list
 
 
 class PipelineCallbackServicer(inference_pb2_grpc.PipelineCallbackServiceServicer):
     """
-    gRPC handler for PipelineCallbackService on the orchestrator.
-
-    Workers call DeliverResult when they finish the last shard. This
-    servicer deserializes the output tensor and delivers it to the
-    shared ResultStore so waiting PipelineRunner calls unblock.
+    Receives step results and load reports from workers.
 
     Parameters
     ----------
     result_store : ResultStore
-        The shared slot map used by PipelineRunner.
+        Store that waiting threads block on.
     """
 
     def __init__(self, result_store: ResultStore) -> None:
-        self._result_store = result_store
+        self._store = result_store
 
     def DeliverResult(self, request, context):
         """
-        Receive a pipeline result from the last worker.
+        Store the outcome of one pipeline step.
 
         Parameters
         ----------
-        request : inference_pb2.DeliverResultRequest
-            Contains request_id, serialized output tensor, and accumulated
-            per-node timing and memory data.
+        request : pissm.DeliverResultRequest
+            The result.
         context : grpc.ServicerContext
-            The gRPC call context.
+            The call context.
 
         Returns
         -------
-        inference_pb2.DeliverResultResponse
-            Acknowledgement with success=True.
+        pissm.DeliverResultResponse
+            acknowledged is False if nobody is waiting for the result.
         """
-        output_tensor = deserialize_tensor(
-            request.output_tensor,
-            list(request.output_shape),
-            request.output_dtype,
-        )
-        result = PipelineResult(
-            output_tensor=output_tensor,
-            node_latencies_ms=list(request.node_latencies_ms),
-            node_peak_memory_mb=list(request.node_peak_memory_mb),
-        )
-        self._result_store.deliver(request.request_id, result)
-        return inference_pb2.DeliverResultResponse(acknowledged=True)
+        found = self._store.deliver(request.request_id, request.result)
+        if not found:
+            logger.warning(
+                "result for unknown or expired request %s", request.request_id
+            )
+        return pb.DeliverResultResponse(acknowledged=found)
 
     def ReportShardReady(self, request, context):
         """
-        Receive a shard-load outcome from a worker's background load.
+        Store a worker's load outcome.
 
         Parameters
         ----------
-        request : inference_pb2.ShardReadyRequest
-            Carries model_name, node_id, and the load outcome.
+        request : pissm.ShardReadyRequest
+            The report.
         context : grpc.ServicerContext
-            The gRPC call context.
+            The call context.
 
         Returns
         -------
-        inference_pb2.ShardReadyResponse
-            Acknowledgement with acknowledged=True.
+        pissm.ShardReadyResponse
+            acknowledged is False if no load is waiting for this worker.
         """
         result = ShardReadyResult(
+            node_id=request.node_id,
             success=request.success,
             error_message=request.error_message,
             memory_used_mb=request.memory_used_mb,
             layers_loaded=request.layers_loaded,
         )
-        self._result_store.deliver(
-            f"shard:{request.model_name}:{request.node_id}", result
-        )
-        return inference_pb2.ShardReadyResponse(acknowledged=True)
+        key = shard_ready_key(request.model_name, request.node_id)
+        return pb.ShardReadyResponse(acknowledged=self._store.deliver(key, result))
+
+
+def shard_ready_key(model_name: str, node_id: str) -> str:
+    """
+    ResultStore key for a worker's load report.
+
+    Parameters
+    ----------
+    model_name : str
+        The model.
+    node_id : str
+        The worker.
+
+    Returns
+    -------
+    str
+        A key unique to this model and node.
+    """
+    return f"shard:{model_name}:{node_id}"
 
 
 class PipelineRunner:
     """
-    Orchestrates shard loading, pipeline execution, and shard unloading.
-
-    load() resolves each shard's tensor metadata from ModelStore and
-    dispatches it to every worker via LoadShard, then waits for every
-    worker's ReportShardReady before returning - two separate phases,
-    so every worker fetches its own weights independently and in
-    parallel with the others. run_forward() fires RunShard at the first
-    worker and blocks until the last worker calls DeliverResult.
-    unload() sends UnloadShard to all workers.
+    Loads a plan onto workers and runs generations across it.
 
     Parameters
     ----------
-    model_store : ModelStore
-        The orchestrator's checkpoint-metadata host for shard planning.
     plan : DispatchPlan
-        The dispatch plan describing which worker owns which layers.
-    orchestrator_callback_address : str
-        Address of the orchestrator's PipelineCallbackService (host:port).
-        Passed to every worker so it knows where to call back
-        ReportShardReady (and, for the last shard, DeliverResult).
+        The shard topology.
+    config_json : bytes
+        The model's config.json, sent to every worker.
+    manifest : ModelManifest
+        The model's manifest, for quantization, context and digests.
+    callback_address : str
+        Address of this orchestrator's PipelineCallbackService.
     result_store : ResultStore
-        Shared slot map to register and wait for pipeline results and
-        shard-load outcomes.
-    timeout_s : float
-        Seconds to wait for an inference result before raising
-        TimeoutError.
-    load_timeout_s : float or None
-        Seconds to wait for a worker's ReportShardReady before raising
-        TimeoutError. None (the default) waits indefinitely; pass a
-        number to bound it.
+        Store shared with the callback servicer.
+    pool : ChannelPool
+        Persistent channels to workers.
+    registry : NodeRegistry or None
+        Used to notice workers that stop heartbeating mid-generation.
+    load_timeout_s : float
+        Longest wait for all shards to load.
+    max_sessions : int
+        Sessions each worker is asked to provision.
+    on_generation : callable or None
+        Called with the number of drafted tokens, accepted tokens and prompt tokens served
+        from a saved state when a generation finishes.
     """
 
     def __init__(
         self,
-        model_store,
-        plan,
-        orchestrator_callback_address: str,
+        plan: DispatchPlan,
+        config_json: bytes,
+        manifest,
+        callback_address: str,
         result_store: ResultStore,
-        timeout_s: float = 30.0,
-        load_timeout_s: float | None = None,
+        pool: ChannelPool,
+        registry: NodeRegistry | None = None,
+        load_timeout_s: float = DEFAULT_LOAD_TIMEOUT_S,
+        max_sessions: int = 4,
+        on_generation=None,
     ) -> None:
-        self._model_store = model_store
         self._plan = plan
-        self._callback_address = orchestrator_callback_address
-        self._result_store = result_store
-        self._timeout_s = timeout_s
+        self._config_json = config_json
+        self._manifest = manifest
+        self._callback_address = callback_address
+        self._store = result_store
+        self._pool = pool
+        self._registry = registry
         self._load_timeout_s = load_timeout_s
-        self._generation_lock = threading.Lock()
+        self._max_sessions = max_sessions
+        self._wire = tensors.WIRE_DTYPE_NAMES[manifest.wire_dtype]
+        self._inline = len(plan.assignments) == 1
+        self._on_generation = on_generation
+        self._stats_lock = threading.Lock()
+        self.drafted = 0
+        self.accepted = 0
 
-    def _shard_ready_key(self, node_id: str) -> str:
+    @property
+    def plan(self) -> DispatchPlan:
         """
-        Build the ResultStore key a worker's ReportShardReady resolves.
-
-        Parameters
-        ----------
-        node_id : str
-            The worker's node ID.
+        The plan this runner executes.
 
         Returns
         -------
-        str
-            Namespaced key unique to this model and node.
+        DispatchPlan
+            The shard topology.
         """
-        return f"shard:{self._plan.model_name}:{node_id}"
+        return self._plan
 
-    def load(self) -> None:
+    # --- loading -------------------------------------------------------
+
+    def load(self) -> list:
         """
-        Dispatch shard metadata to every worker, then wait for all to load.
+        Send LoadShard to every worker and wait until all report ready.
 
-        Two phases: first sends LoadShard (tensor locations and config)
-        to every worker in plan order, so each one starts fetching its
-        own weights independently as soon as it's dispatched. Only once
-        every worker has been dispatched does this wait for each one's
-        ReportShardReady, so a slow download on one worker doesn't
-        delay starting the next worker's download.
+        Workers start loading as soon as they are dispatched, so a slow
+        worker does not delay the others.
+
+        Returns
+        -------
+        list[ShardReadyResult]
+            One report per worker, in plan order.
 
         Raises
         ------
         PipelineError
-            If a worker rejects LoadShard outright, or reports a failed
-            load via ReportShardReady.
+            If a worker rejects the assignment or fails to load.
         TimeoutError
-            If a worker's ReportShardReady doesn't arrive within
-            load_timeout_s.
+            If a worker does not report in time.
         """
-        for assignment in self._plan.assignments:
-            self._result_store.create_slot(self._shard_ready_key(assignment.node_id))
-
-        n = len(self._plan.assignments)
-        with tqdm(
-            total=n, desc="dispatching shard metadata", unit="shard", leave=False
-        ) as pbar:
-            for assignment in self._plan.assignments:
-                addr = f"{assignment.ip_address}:{assignment.inference_port}"
-                pbar.set_description(
-                    f"shard [{assignment.layer_start},{assignment.layer_end}) -> {addr}"
-                )
-                tensor_locations, config_json = self._model_store.extract_shard(
-                    self._plan.arch,
-                    assignment.layer_start,
-                    assignment.layer_end,
-                    assignment.is_first,
-                    assignment.is_last,
-                )
-                request = inference_pb2.LoadShardRequest(
-                    model_name=self._plan.model_name,
-                    checkpoint=self._plan.checkpoint,
-                    arch=self._plan.arch,
-                    layer_start=assignment.layer_start,
-                    layer_end=assignment.layer_end,
-                    total_layers=self._plan.total_layers,
-                    next_worker_address=assignment.next_worker_address,
-                    tensor_locations=[
-                        inference_pb2.TensorLocation(
-                            dest_name=location.dest_name,
-                            source_name=location.source_name,
-                            source_file=location.source_file,
-                        )
-                        for location in tensor_locations
-                    ],
-                    model_config_json=config_json,
-                    orchestrator_callback_address=self._callback_address,
-                )
-                with WorkerClient(addr) as client:
-                    response = client.load_shard(request)
-                if not response.success:
-                    raise PipelineError(
-                        f"worker {assignment.node_id} rejected LoadShard: "
-                        f"{response.error_message}"
-                    )
-                pbar.update(1)
-
-        executor = ThreadPoolExecutor(max_workers=n)
+        name = self._plan.model_name
+        for a in self._plan.assignments:
+            self._store.create_slot(shard_ready_key(name, a.node_id))
         try:
-            futures = {
-                executor.submit(
-                    self._result_store.wait,
-                    self._shard_ready_key(assignment.node_id),
-                    self._load_timeout_s,
-                ): assignment
-                for assignment in self._plan.assignments
-            }
-            with tqdm(
-                total=n,
-                desc="waiting for workers to finish loading",
-                unit="shard",
-                leave=False,
-            ) as pbar:
-                for future in as_completed(futures):
-                    assignment = futures[future]
-                    result = future.result()
-                    if not result.success:
-                        raise PipelineError(
-                            f"worker {assignment.node_id} failed to load shard: "
-                            f"{result.error_message}"
-                        )
-                    pbar.set_description(f"{assignment.node_id} ready")
-                    pbar.update(1)
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
+            for a in self._plan.assignments:
+                request = pb.LoadShardRequest(
+                    model_name=name,
+                    checkpoint=self._plan.checkpoint,
+                    config_json=self._config_json,
+                    layer_start=a.layer_start,
+                    layer_end=a.layer_end,
+                    quant=self._plan.quant,
+                    max_context=self._plan.max_context,
+                    max_sessions=self._max_sessions,
+                    next_worker_address=a.next_worker_address,
+                    orchestrator_callback_address=self._callback_address,
+                    wire_dtype=self._wire,
+                    file_digests=[
+                        pb.FileDigest(filename=f, sha256=h)
+                        for f, h in sorted(self._manifest.sha256.items())
+                    ],
+                )
+                try:
+                    reply = self._pool.inference(a.address).LoadShard(
+                        request, timeout=30, wait_for_ready=True
+                    )
+                except grpc.RpcError as err:
+                    raise PipelineError(
+                        f"worker {a.node_id} unreachable: {err.code().name}: {err.details()}"
+                    ) from err
+                if not reply.accepted:
+                    raise PipelineError(
+                        f"worker {a.node_id} rejected the shard: {reply.error_message}"
+                    )
 
-    def run_forward(self, input_tensor: torch.Tensor) -> PipelineResult:
+            results = []
+            deadline = time.monotonic() + self._load_timeout_s
+            for a in self._plan.assignments:
+                result = self._store.wait(
+                    shard_ready_key(name, a.node_id),
+                    max(1.0, deadline - time.monotonic()),
+                    poll=self._load_watch(a.node_id),
+                )
+                if not result.success:
+                    raise PipelineError(
+                        f"worker {a.node_id} failed to load its shard: {result.error_message}"
+                    )
+                results.append(result)
+            return results
+        except BaseException:
+            for a in self._plan.assignments:
+                self._store.discard(shard_ready_key(name, a.node_id))
+            self.unload()
+            raise
+
+    def unload(self) -> None:
         """
-        Fire a single, standalone pipeline forward pass and wait for the result.
+        Release the model on every worker. Unreachable workers are skipped.
+        """
+        for a in self._plan.assignments:
+            try:
+                self._pool.inference(a.address).UnloadShard(
+                    pb.UnloadShardRequest(model_name=self._plan.model_name), timeout=30
+                )
+            except grpc.RpcError as err:
+                logger.warning(
+                    "failed to unload '%s' on %s: %s: %s",
+                    self._plan.model_name,
+                    a.address,
+                    err.code().name,
+                    err.details(),
+                )
 
-        Always starts a fresh generation (reset_cache=True): this is a
-        one-off pass, not a step in an autoregressive decode via generate(),
-        so it must never reuse recurrent-state cache left over from a
-        prior generate() call against the same resident model.
+    # --- generation ----------------------------------------------------
+
+    def _check_alive(self, node_id: str) -> None:
+        """
+        Raise if the registry no longer lists a worker as available.
 
         Parameters
         ----------
-        input_tensor : torch.Tensor
-            Token IDs to pass to the first shard.
-
-        Returns
-        -------
-        PipelineResult
-            The result delivered by the last worker.
+        node_id : str
+            The worker.
 
         Raises
         ------
-        TimeoutError
-            If no result arrives within timeout_s.
+        PipelineError
+            If the worker is missing or unavailable.
         """
-        return self._run_shard_step(input_tensor, reset_cache=True)
+        if self._registry is None:
+            return
+        node = self._registry.get_node(node_id)
+        if node is None or node.status == "unavailable":
+            raise PipelineError(f"worker {node_id} stopped responding")
 
-    def generate(
-        self, input_ids: torch.Tensor, max_new_tokens: int
-    ) -> GenerationResult:
+    def _load_watch(self, node_id: str):
         """
-        Run one full autoregressive generation using per-request recurrent
-        cache state.
-
-        Built on top of generate_stream(), consuming it fully rather than
-        duplicating its reset_cache/lock logic - see that method for the
-        per-step protocol.
+        Build the liveness check used while waiting for a worker to load its shard.
 
         Parameters
         ----------
-        input_ids : torch.Tensor
-            Tokenized prompt of shape (1, prompt_len).
-        max_new_tokens : int
-            Number of tokens to generate.
+        node_id : str
+            The worker.
 
         Returns
         -------
-        GenerationResult
-            The full output_ids and one PipelineResult per generated token.
+        callable
+            Raises PipelineError if the worker left the registry, or has been
+            unavailable for longer than LOAD_STALL_GRACE_S without a break.
+        """
+        silent_since = None
+
+        def check() -> None:
+            nonlocal silent_since
+            if self._registry is None:
+                return
+            node = self._registry.get_node(node_id)
+            if node is not None and node.status != "unavailable":
+                silent_since = None
+                return
+            if silent_since is None:
+                silent_since = time.monotonic()
+            if node is None or time.monotonic() - silent_since > LOAD_STALL_GRACE_S:
+                raise PipelineError(f"worker {node_id} stopped responding")
+
+        return check
+
+    def _check_pipeline(self) -> None:
+        """
+        Raise if any worker in the plan is down.
 
         Raises
         ------
-        TimeoutError
-            If no result arrives within timeout_s for any step.
+        PipelineError
+            If a worker is missing or unavailable.
         """
-        output_ids = input_ids
-        step_results = []
-        for step in self.generate_stream(input_ids, max_new_tokens):
-            output_ids = torch.cat([output_ids, step.token_id], dim=1)
-            step_results.append(step.step_result)
-        return GenerationResult(output_ids=output_ids, step_results=step_results)
+        for a in self._plan.assignments:
+            self._check_alive(a.node_id)
 
-    def generate_stream(self, input_ids: torch.Tensor, max_new_tokens: int):
+    def _end_session(self, session_id: str) -> None:
         """
-        Generator form of generate(): yields one GenerationStep per token
-        as it's produced, instead of returning only after the whole
-        generation completes.
-
-        Lets a caller (e.g. a streaming HTTP endpoint) forward each token
-        to a client incrementally. Sends exactly one RunShard per new
-        token: the first call has reset_cache=True and carries the full
-        prompt (prefill, rebuilds every worker's cache); each subsequent
-        call has reset_cache=False and carries only the single newest
-        token (decode, reuses cache). Holds self._generation_lock for as
-        long as the caller keeps iterating - not just until the first
-        token is yielded - so an overlapping generate()/generate_stream()
-        call against the same resident model is serialized rather than
-        corrupting worker-side cache state.
+        Free a session on every worker, concurrently and best-effort.
 
         Parameters
         ----------
-        input_ids : torch.Tensor
-            Tokenized prompt of shape (1, prompt_len).
-        max_new_tokens : int
-            Number of tokens to generate.
+        session_id : str
+            The session to end.
+        """
+        request = pb.EndSessionRequest(
+            model_name=self._plan.model_name, session_id=session_id
+        )
+
+        def end(a):
+            try:
+                self._pool.inference(a.address).EndSession(request, timeout=5)
+            except grpc.RpcError as err:
+                logger.debug("EndSession on %s failed: %s", a.address, err.code().name)
+
+        assignments = self._plan.assignments
+        if len(assignments) == 1:
+            end(assignments[0])
+            return
+        with ThreadPoolExecutor(max_workers=len(assignments)) as ex:
+            list(ex.map(end, assignments))
+
+    def generate_stream(
+        self, prompt_ids: list, params: GenerationParams
+    ) -> Iterator[GenerationStep]:
+        """
+        Generate tokens one step at a time.
+
+        The first step prefills the prompt, each later step decodes one
+        token. The session is freed on every node when the generator
+        finishes, is closed, or fails.
+
+        Parameters
+        ----------
+        prompt_ids : list[int]
+            Token ids of the prompt. Must not be empty.
+        params : GenerationParams
+            Generation settings.
 
         Yields
         ------
         GenerationStep
-            One per generated token, in generation order.
+            One per generated token, excluding a stop token.
 
         Raises
         ------
+        PipelineError
+            If any worker fails or goes away, or rejects a step.
         TimeoutError
-            If no result arrives within timeout_s for any step.
+            If a step or the whole generation exceeds its time budget.
         """
-        with self._generation_lock:
-            next_input = input_ids
-            for step in range(max_new_tokens):
-                result = self._run_shard_step(next_input, reset_cache=(step == 0))
-                next_token = (
-                    result.output_tensor[0, -1, :].argmax().unsqueeze(0).unsqueeze(0)
-                )
-                next_input = next_token
-                yield GenerationStep(token_id=next_token, step_result=result)
-
-    def _run_shard_step(
-        self, input_tensor: torch.Tensor, reset_cache: bool
-    ) -> PipelineResult:
-        """
-        Fire one RunShardRequest at the first worker and wait for the result.
-
-        Parameters
-        ----------
-        input_tensor : torch.Tensor
-            Token IDs (first shard) to send for this step.
-        reset_cache : bool
-            True to have every worker discard its cache and rebuild fresh
-            before running input_tensor; False to reuse existing cache.
-
-        Returns
-        -------
-        PipelineResult
-            The result delivered by the last worker.
-
-        Raises
-        ------
-        TimeoutError
-            If no result arrives within timeout_s.
-        """
-        request_id = str(uuid.uuid4())
-        self._result_store.create_slot(request_id)
-
-        out_data, out_shape, out_dtype = serialize_tensor(input_tensor)
-        first = self._plan.assignments[0]
-        run_request = inference_pb2.RunShardRequest(
-            model_name=self._plan.model_name,
-            input_tensor=out_data,
-            input_shape=out_shape,
-            input_dtype=out_dtype,
-            request_id=request_id,
-            orchestrator_callback_address=self._callback_address,
-            reset_cache=reset_cache,
-        )
-        addr = f"{first.ip_address}:{first.inference_port}"
-        with WorkerClient(addr) as client:
-            client.run_shard(run_request)
-
-        return self._result_store.wait(request_id, self._timeout_s)
-
-    def unload(self) -> None:
-        """
-        Send UnloadShard to every worker in the plan.
-
-        A worker that's unreachable (e.g. it crashed or was replaced)
-        is logged and skipped rather than aborting the rest - callers
-        such as redistribution rely on every reachable node getting
-        freed even if one node in the old plan is gone.
-        """
-        for assignment in self._plan.assignments:
-            request = inference_pb2.UnloadShardRequest(
-                model_name=self._plan.model_name,
+        if not prompt_ids:
+            raise PipelineError("prompt is empty")
+        sampling = params.sampling
+        if sampling.temperature > 0 and sampling.seed == 0:
+            sampling = SamplingParams(
+                **{**sampling.__dict__, "seed": secrets.randbits(62) | 1}
             )
-            addr = f"{assignment.ip_address}:{assignment.inference_port}"
-            try:
-                with WorkerClient(addr) as client:
-                    client.unload_shard(request)
-            except grpc.RpcError as err:
-                logger.warning(
-                    "Failed to unload '%s' on %s: %s: %s",
-                    self._plan.model_name,
-                    addr,
-                    err.code().name,
-                    err.details(),
-                )
+        first = self._plan.assignments[0]
+        stub = self._pool.inference(first.address)
+        session_id = uuid.uuid4().hex
+        request = pb.GenerateRequest(
+            model_name=self._plan.model_name,
+            session_id=session_id,
+            prompt_ids=[int(t) for t in prompt_ids],
+            sampling=pb.SamplingParams(
+                temperature=sampling.temperature,
+                top_k=sampling.top_k,
+                top_p=sampling.top_p,
+                min_p=sampling.min_p,
+                repetition_penalty=sampling.repetition_penalty,
+                seed=sampling.seed,
+            ),
+            max_new_tokens=params.max_new_tokens,
+            stop_token_ids=list(params.stop_token_ids),
+            deadline_unix_ms=int((time.time() + params.timeout_s) * 1000),
+            max_context=self._plan.max_context,
+            speculate_k=params.speculate_k,
+            prefix_cache=params.prefix_cache,
+            callback_address=first.address,
+        )
+        stream = stub.Generate(request, timeout=params.timeout_s)
+        finished = threading.Event()
+        failure: list = []
+
+        def watch() -> None:
+            while not finished.wait(LIVENESS_POLL_S):
+                try:
+                    self._check_pipeline()
+                except PipelineError as err:
+                    failure.append(err)
+                    stream.cancel()
+                    return
+
+        watcher = threading.Thread(target=watch, name="pissm-watch", daemon=True)
+        watcher.start()
+        clean = False
+        last = time.monotonic()
+        try:
+            for event in stream:
+                now = time.monotonic()
+                per_token = (now - last) * 1000.0 / max(1, len(event.tokens))
+                last = now
+                for token in event.tokens:
+                    yield GenerationStep(
+                        token_id=int(token),
+                        step_ms=per_token,
+                        node_latencies_ms=list(event.node_latencies_ms),
+                        node_peak_memory_mb=list(event.node_peak_memory_mb),
+                    )
+                if event.done:
+                    if event.error_message:
+                        raise PipelineError(event.error_message)
+                    with self._stats_lock:
+                        self.drafted += event.drafted
+                        self.accepted += event.accepted
+                    if self._on_generation is not None:
+                        self._on_generation(
+                            event.drafted, event.accepted, event.reused_tokens
+                        )
+                    clean = True
+                    return
+            raise PipelineError("worker ended the stream without finishing")
+        except grpc.RpcError as err:
+            if failure:
+                raise failure[0] from err
+            if err.code() == grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise TimeoutError("generation exceeded its time budget") from err
+            raise PipelineError(
+                f"worker {first.node_id} failed: {err.code().name}: {err.details()}"
+            ) from err
+        finally:
+            finished.set()
+            stream.cancel()
+            if not clean:
+                self._end_session(session_id)

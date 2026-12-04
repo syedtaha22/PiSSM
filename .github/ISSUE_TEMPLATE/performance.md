@@ -23,7 +23,7 @@ labels: performance
 - Node count:
 
 ## Profiling Output
-<!-- Paste output from scripts/profile_single_node.py or equivalent. -->
+<!-- Paste output from scripts/benchmark_engine.py or equivalent. -->
 ```
 paste here
 ```

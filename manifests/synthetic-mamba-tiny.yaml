@@ -1,0 +1,11 @@
+# Tiny random-weight Mamba model for trying the cluster without a download.
+# Create the checkpoint first:
+#
+#   python scripts/make_synthetic_checkpoint.py mamba-tiny checkpoints/synth-mamba-tiny
+#
+# The output is meaningless text because the weights are untrained. The path
+# is relative to the directory the orchestrator runs from.
+name: synthetic-mamba-tiny
+checkpoint: checkpoints/synth-mamba-tiny
+quant: q8
+max_context: 256
