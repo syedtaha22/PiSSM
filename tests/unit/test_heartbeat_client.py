@@ -196,3 +196,28 @@ class TestHeartbeatClientResilience:
         new_server.stop(grace=0)
 
         assert new_registry.get_node("test-node") is not None
+
+
+class TestMemoryCap:
+    """
+    The memory a worker offers is bounded by its budget.
+    """
+
+    def test_reported_memory_never_exceeds_the_budget(self):
+        """
+        With a budget of 64 MB the registry sees at most 64 MB available.
+        """
+        server, address, registry = start_test_server()
+        client = HeartbeatClient(
+            orchestrator_address=address,
+            node_id="capped",
+            interval_s=TEST_INTERVAL_S,
+            inference_port=50052,
+            memory_cap_mb=64,
+        )
+        client.start()
+        time.sleep(0.5)
+        client.stop()
+        server.stop(grace=0)
+
+        assert registry.get_node("capped").available_ram_mb <= 64

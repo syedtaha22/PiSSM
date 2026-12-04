@@ -1,0 +1,6 @@
+# HuggingFaceTB/SmolLM2-135M: Llama architecture, 30 layers, tied embeddings.
+name: smollm2-135m
+arch: llm-transformer
+checkpoint: HuggingFaceTB/SmolLM2-135M
+quant: q8
+max_context: 2048

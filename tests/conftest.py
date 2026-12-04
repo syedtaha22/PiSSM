@@ -14,8 +14,11 @@ import grpc
 import pytest
 from fastapi.testclient import TestClient
 
+from cluster.channels import ChannelPool
+from inference import native
 from inference.model_registry import ModelRegistry
-from orchestrator.http_api import create_app
+from inference.synthetic import write_checkpoint
+from orchestrator.api import create_app
 from orchestrator.node_registry import NodeRegistry
 from orchestrator.pipeline import ResultStore
 from orchestrator.service import NodeServiceServicer
@@ -65,11 +68,17 @@ def fastapi_test_client(registry, model_registry, result_store):
     starlette.testclient.TestClient
         A test client for the orchestrator's FastAPI app.
     """
+    pool = ChannelPool()
     app = create_app(
-        registry, model_registry, result_store, callback_address="localhost:50060"
+        registry,
+        model_registry,
+        result_store,
+        callback_address="localhost:50060",
+        pool=pool,
     )
     with TestClient(app) as client:
         yield client
+    pool.close()
 
 
 @pytest.fixture
@@ -103,3 +112,79 @@ def grpc_server_and_channel(registry):
 
     channel.close()
     server.stop(grace=0)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def engine_threads():
+    """
+    Start the engine's thread pool with two threads for the whole session.
+    """
+    native.init_threads(2)
+
+
+@pytest.fixture(scope="session")
+def checkpoint_factory(tmp_path_factory):
+    """
+    Return a function that writes (once) and returns a synthetic checkpoint.
+
+    Parameters
+    ----------
+    tmp_path_factory : pytest.TempPathFactory
+        Pytest's session temp directory factory.
+
+    Returns
+    -------
+    callable
+        Takes a preset name from inference.synthetic.PRESETS and returns
+        the checkpoint directory as a pathlib.Path.
+    """
+    cache = {}
+
+    def make(preset: str):
+        if preset not in cache:
+            path = tmp_path_factory.mktemp(preset)
+            write_checkpoint(preset, path, seed=1)
+            cache[preset] = path
+        return cache[preset]
+
+    return make
+
+
+@pytest.fixture(scope="session")
+def mamba_dir(checkpoint_factory):
+    """
+    Directory of a tiny random Mamba checkpoint.
+    """
+    return checkpoint_factory("mamba-tiny")
+
+
+@pytest.fixture(scope="session")
+def falcon_dir(checkpoint_factory):
+    """
+    Directory of a tiny random Falcon-Mamba checkpoint.
+    """
+    return checkpoint_factory("falcon-mamba-tiny")
+
+
+@pytest.fixture(scope="session")
+def llama_dir(checkpoint_factory):
+    """
+    Directory of a tiny random Llama checkpoint.
+    """
+    return checkpoint_factory("llama-tiny")
+
+
+@pytest.fixture(scope="session")
+def qwen2_dir(checkpoint_factory):
+    """
+    Directory of a tiny random Qwen2 checkpoint (attention biases, tied head).
+    """
+    return checkpoint_factory("qwen2-tiny")
+
+
+@pytest.fixture(autouse=True)
+def no_weight_cache(monkeypatch):
+    """
+    Keep the on-disk weight cache out of tests unless a test opts in.
+    """
+    monkeypatch.setenv("PISSM_WEIGHT_CACHE", "off")

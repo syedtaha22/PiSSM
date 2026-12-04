@@ -1,0 +1,7 @@
+# Qwen/Qwen2.5-0.5B: Qwen2 architecture with attention biases and tied
+# embeddings.
+name: qwen2.5-0.5b
+arch: llm-transformer
+checkpoint: Qwen/Qwen2.5-0.5B
+quant: q8
+max_context: 4096

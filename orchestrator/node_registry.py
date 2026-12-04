@@ -182,6 +182,29 @@ class NodeRegistry:
             nodes = [n for n in nodes if n.status == status_filter]
         return nodes
 
+    def mark_unavailable(self, node_id: str) -> bool:
+        """
+        Mark a node unavailable at once, without waiting for missed heartbeats.
+
+        The node returns to available on its next heartbeat.
+
+        Parameters
+        ----------
+        node_id : str
+            The node to mark.
+
+        Returns
+        -------
+        bool
+            True if the node was known and its status changed.
+        """
+        with self._lock:
+            node = self._nodes.get(node_id)
+            if node is None or node.status == "unavailable":
+                return False
+            node.status = "unavailable"
+            return True
+
     def reap_stale_nodes(self) -> list[str]:
         """
         Mark nodes that have exceeded the heartbeat timeout as unavailable.

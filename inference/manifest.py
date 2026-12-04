@@ -1,29 +1,35 @@
 """
 Model manifest parsing and validation.
 
-Provides the ModelManifest dataclass for representing a model's
-configuration, and functions to load and validate manifest data from
-YAML files or in-memory dictionaries. Validation checks all required
-fields, supported architecture and input type values, and positive
-integer constraints.
+A manifest names a model and says where its weights live. Architecture,
+layer count and dimensions come from the checkpoint's config.json, so a
+manifest only needs a name and a checkpoint. Optional fields choose the
+weight quantization, the context bound, the activation wire type and
+SHA-256 digests that the weight files must match. Declared dimensions are
+checked against the config when the model is loaded.
 """
 
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 
 import yaml
 
-SUPPORTED_ARCHITECTURES = ("mamba", "s4", "llm-transformer")
-SUPPORTED_INPUT_TYPES = ("text", "timeseries", "audio")
-REQUIRED_FIELDS = (
-    "name",
-    "arch",
-    "checkpoint",
-    "layers",
-    "hidden_dim",
-    "state_dim",
-    "input_type",
-    "tokenizer",
-)
+from inference.native import QUANT_NAMES
+
+SUPPORTED_ARCHITECTURES = ("auto", "mamba", "llm-transformer")
+SUPPORTED_INPUT_TYPES = ("text",)
+SUPPORTED_WIRE_DTYPES = ("f32", "f16")
+REQUIRED_FIELDS = ("name", "checkpoint")
+
+DEFAULT_QUANT = "q8"
+DEFAULT_MAX_CONTEXT = 2048
+MIN_MAX_CONTEXT = 8
+MAX_MAX_CONTEXT = 1 << 20
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_FILE_RE = re.compile(r"^[A-Za-z0-9][\w.-]{0,200}\.safetensors$")
+_OPTIONAL_DIMS = ("layers", "hidden_dim", "state_dim")
 
 
 class ManifestError(Exception):
@@ -35,88 +41,151 @@ class ManifestError(Exception):
 @dataclass(frozen=True)
 class ModelManifest:
     """
-    Immutable representation of a model manifest.
+    Immutable, validated manifest.
 
     Parameters
     ----------
     name : str
-        Unique model name, no spaces.
-    arch : str
-        Model architecture: "mamba", "s4", or "llm-transformer".
+        Unique model name made of letters, digits, dots, dashes and
+        underscores.
     checkpoint : str
-        HuggingFace model ID or local path to the checkpoint.
-    layers : int
-        Number of model layers.
-    hidden_dim : int
-        Hidden dimension size.
-    state_dim : int
-        State space dimension size.
-    input_type : str
-        Input data type: "text", "timeseries", or "audio".
+        Local directory or Hugging Face repo id holding the weights.
+    arch : str
+        "mamba", "llm-transformer", or "auto" to read it from the config.
     tokenizer : str
-        HuggingFace tokenizer ID or local path.
+        Path or repo id of a tokenizer. Empty uses the checkpoint's own
+        tokenizer.json.
+    input_type : str
+        Input kind. Only "text" is supported.
+    quant : str
+        Weight storage: "f32", "f16", "q8" or "q4".
+    max_context : int
+        Longest sequence a session may reach.
+    wire_dtype : str
+        Activation type between workers: "f32" or "f16".
+    sha256 : dict[str, str]
+        Expected SHA-256 digests by weight file name.
+    layers : int or None
+        Declared layer count, checked against the config.
+    hidden_dim : int or None
+        Declared hidden size, checked against the config.
+    state_dim : int or None
+        Declared state size, checked against the config.
     """
 
     name: str
-    arch: str
     checkpoint: str
-    layers: int
-    hidden_dim: int
-    state_dim: int
-    input_type: str
-    tokenizer: str
+    arch: str = "auto"
+    tokenizer: str = ""
+    input_type: str = "text"
+    quant: str = DEFAULT_QUANT
+    max_context: int = DEFAULT_MAX_CONTEXT
+    wire_dtype: str = "f32"
+    sha256: dict = field(default_factory=dict, compare=False)
+    layers: int | None = None
+    hidden_dim: int | None = None
+    state_dim: int | None = None
 
 
-def validate_manifest(data: dict) -> None:
+def validate_manifest(data) -> None:
     """
     Validate a manifest data dictionary.
-
-    Checks that all required fields are present, architecture and
-    input type are supported, numeric fields are positive integers,
-    and the name contains no spaces.
 
     Parameters
     ----------
     data : dict
-        The parsed YAML data to validate.
+        The parsed YAML or JSON data.
 
     Raises
     ------
     ManifestError
-        If any validation check fails.
+        If a required field is missing, a value is unsupported or out of
+        range, or a field has the wrong type.
     """
-    for field in REQUIRED_FIELDS:
-        if field not in data:
-            raise ManifestError(f"Missing required field: {field}")
+    if not isinstance(data, dict):
+        raise ManifestError("Manifest must be a mapping of fields")
+    for name in REQUIRED_FIELDS:
+        if name not in data:
+            raise ManifestError(f"Missing required field: {name}")
 
-    if data["arch"] not in SUPPORTED_ARCHITECTURES:
+    if not isinstance(data["name"], str) or not _NAME_RE.match(data["name"]):
         raise ManifestError(
-            f"Unsupported arch: '{data['arch']}'. "
-            f"Must be one of {SUPPORTED_ARCHITECTURES}"
+            "Field 'name' must be 1 to 64 letters, digits, dots, dashes or underscores, "
+            f"got {data['name']!r}"
+        )
+    checkpoint = data["checkpoint"]
+    if (
+        not isinstance(checkpoint, str)
+        or not checkpoint
+        or len(checkpoint) > 512
+        or "\0" in checkpoint
+    ):
+        raise ManifestError(
+            "Field 'checkpoint' must be a non-empty string of at most 512 characters"
         )
 
-    if data["input_type"] not in SUPPORTED_INPUT_TYPES:
+    arch = data.get("arch", "auto")
+    if arch not in SUPPORTED_ARCHITECTURES:
         raise ManifestError(
-            f"Unsupported input_type: '{data['input_type']}'. "
-            f"Must be one of {SUPPORTED_INPUT_TYPES}"
+            f"Unsupported arch: '{arch}'. Must be one of {SUPPORTED_ARCHITECTURES}"
+        )
+    input_type = data.get("input_type", "text")
+    if input_type not in SUPPORTED_INPUT_TYPES:
+        raise ManifestError(
+            f"Unsupported input_type: '{input_type}'. Must be one of {SUPPORTED_INPUT_TYPES}"
+        )
+    quant = data.get("quant", DEFAULT_QUANT)
+    if quant not in QUANT_NAMES:
+        raise ManifestError(
+            f"Unsupported quant: '{quant}'. Must be one of {tuple(QUANT_NAMES)}"
+        )
+    wire = data.get("wire_dtype", "f32")
+    if wire not in SUPPORTED_WIRE_DTYPES:
+        raise ManifestError(
+            f"Unsupported wire_dtype: '{wire}'. Must be one of {SUPPORTED_WIRE_DTYPES}"
+        )
+    tokenizer = data.get("tokenizer", "")
+    if not isinstance(tokenizer, str) or len(tokenizer) > 512 or "\0" in tokenizer:
+        raise ManifestError(
+            "Field 'tokenizer' must be a string of at most 512 characters"
         )
 
-    for field in ("layers", "hidden_dim", "state_dim"):
-        value = data[field]
-        if not isinstance(value, int) or value <= 0:
+    ctx = data.get("max_context", DEFAULT_MAX_CONTEXT)
+    if (
+        not isinstance(ctx, int)
+        or isinstance(ctx, bool)
+        or not MIN_MAX_CONTEXT <= ctx <= MAX_MAX_CONTEXT
+    ):
+        raise ManifestError(
+            f"Field 'max_context' must be an integer from {MIN_MAX_CONTEXT} to {MAX_MAX_CONTEXT}, "
+            f"got {ctx!r}"
+        )
+    for dim in _OPTIONAL_DIMS:
+        value = data.get(dim)
+        if value is not None and (
+            not isinstance(value, int) or isinstance(value, bool) or value <= 0
+        ):
             raise ManifestError(
-                f"Field '{field}' must be a positive integer, got {value}"
+                f"Field '{dim}' must be a positive integer, got {value!r}"
             )
 
-    if " " in data["name"]:
-        raise ManifestError(
-            f"Field 'name' must not contain spaces, got '{data['name']}'"
-        )
+    digests = data.get("sha256", {})
+    if not isinstance(digests, dict):
+        raise ManifestError("Field 'sha256' must map weight file names to digests")
+    for filename, digest in digests.items():
+        if not isinstance(filename, str) or not _FILE_RE.match(filename):
+            raise ManifestError(
+                f"sha256 key {filename!r} is not a safetensors file name"
+            )
+        if not isinstance(digest, str) or not _SHA_RE.match(digest):
+            raise ManifestError(
+                f"sha256 value for {filename} must be 64 hexadecimal characters"
+            )
 
 
 def manifest_from_dict(data: dict) -> ModelManifest:
     """
-    Validate a manifest data dictionary and construct a ModelManifest.
+    Validate a manifest dictionary and construct a ModelManifest.
 
     Parameters
     ----------
@@ -134,16 +203,19 @@ def manifest_from_dict(data: dict) -> ModelManifest:
         If validation fails.
     """
     validate_manifest(data)
-
     return ModelManifest(
         name=data["name"],
-        arch=data["arch"],
         checkpoint=data["checkpoint"],
-        layers=data["layers"],
-        hidden_dim=data["hidden_dim"],
-        state_dim=data["state_dim"],
-        input_type=data["input_type"],
-        tokenizer=data["tokenizer"],
+        arch=data.get("arch", "auto"),
+        tokenizer=data.get("tokenizer", ""),
+        input_type=data.get("input_type", "text"),
+        quant=data.get("quant", DEFAULT_QUANT),
+        max_context=data.get("max_context", DEFAULT_MAX_CONTEXT),
+        wire_dtype=data.get("wire_dtype", "f32"),
+        sha256={k: v.lower() for k, v in data.get("sha256", {}).items()},
+        layers=data.get("layers"),
+        hidden_dim=data.get("hidden_dim"),
+        state_dim=data.get("state_dim"),
     )
 
 
@@ -164,12 +236,13 @@ def load_manifest(path: str) -> ModelManifest:
     Raises
     ------
     ManifestError
-        If the file is not found or validation fails.
+        If the file is missing or unparseable, or validation fails.
     """
     try:
         with open(path) as f:
             data = yaml.safe_load(f)
     except FileNotFoundError:
         raise ManifestError(f"Manifest file not found: {path}")
-
+    except yaml.YAMLError as err:
+        raise ManifestError(f"Manifest is not valid YAML: {err}") from err
     return manifest_from_dict(data)

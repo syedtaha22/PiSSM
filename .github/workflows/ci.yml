@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: Tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The arm64 runner executes the NEON kernels natively.
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          bash scripts/generate_proto.sh
+
+      - name: Lint
+        run: |
+          ruff check .
+          black --check .
+          clang-format --dry-run -Werror $(
+            find engine \( -name '*.cpp' -o -name '*.hpp' -o -name '*.h' \) \
+              -not -path '*/build/*'
+          )
+
+      - name: Test
+        run: python -m pytest tests -v
+
+  sanitizers:
+    name: Engine under AddressSanitizer and UBSan
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          bash scripts/generate_proto.sh
+
+      - name: Build the engine with sanitizers
+        run: |
+          cmake -S engine -B "$RUNNER_TEMP/asan" -DPISSM_SANITIZE=ON -DPISSM_BUILD_TESTS=OFF
+          cmake --build "$RUNNER_TEMP/asan" --parallel 2
+
+      - name: Run engine, worker and pipeline tests
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          export PISSM_ENGINE_LIB="$RUNNER_TEMP/asan/libpissm.so"
+          export LD_PRELOAD="$(gcc -print-file-name=libasan.so) $(gcc -print-file-name=libubsan.so)"
+          python -m pytest tests/unit/test_engine.py tests/unit/test_worker_service.py \
+            tests/unit/test_pipeline.py -v
+
+  dashboard:
+    name: Dashboard
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build

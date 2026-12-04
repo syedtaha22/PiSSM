@@ -11,6 +11,7 @@ call.
 
 import argparse
 import logging
+import signal
 import threading
 from concurrent import futures
 from pathlib import Path
@@ -18,8 +19,11 @@ from pathlib import Path
 import grpc
 import uvicorn
 
+from cluster.channels import DEFAULT_MAX_MESSAGE_BYTES, ChannelPool, server_options
+from cluster.logs import configure_logging
 from inference.manifest import ManifestError, load_manifest
 from inference.model_registry import ModelRegistry
+from orchestrator.api import DEV_ORIGINS, HttpSettings, create_app
 from orchestrator.config import (
     DEFAULT_GRPC_PORT,
     DEFAULT_HEARTBEAT_INTERVAL_S,
@@ -27,11 +31,9 @@ from orchestrator.config import (
     DEFAULT_MISSED_HEARTBEATS_THRESHOLD,
     DEFAULT_REAPER_INTERVAL_S,
 )
-from orchestrator.http_api import create_app
 from orchestrator.node_registry import NodeRegistry
 from orchestrator.pipeline import PipelineCallbackServicer, ResultStore
 from orchestrator.service import NodeServiceServicer
-from orchestrator.worker_client import _CHANNEL_OPTIONS
 from proto.generated import inference_pb2_grpc, nodes_pb2_grpc
 from worker.system_info import get_ip_address
 
@@ -113,143 +115,193 @@ def run_reaper(registry, interval_s, stop_event):
 
 
 def create_server(
-    port=DEFAULT_GRPC_PORT,
-    heartbeat_interval_s=DEFAULT_HEARTBEAT_INTERVAL_S,
-    missed_threshold=DEFAULT_MISSED_HEARTBEATS_THRESHOLD,
-    reaper_interval_s=DEFAULT_REAPER_INTERVAL_S,
-    max_workers=10,
-    callback_host=None,
+    port: int = DEFAULT_GRPC_PORT,
+    heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
+    missed_threshold: int = DEFAULT_MISSED_HEARTBEATS_THRESHOLD,
+    reaper_interval_s: float = DEFAULT_REAPER_INTERVAL_S,
+    max_workers: int = 16,
+    callback_host: str | None = None,
+    http_settings: HttpSettings | None = None,
+    manifests_dir: Path | None = None,
+    max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+    bind: str = "[::]",
 ):
     """
-    Create and configure the orchestrator gRPC server and HTTP API.
+    Create the orchestrator's gRPC server and HTTP app.
 
-    Registers both NodeService (heartbeat/registry) and
-    PipelineCallbackService (result delivery) on the same gRPC server,
-    and builds a FastAPI app wired to the same NodeRegistry and a new
-    ModelRegistry. The FastAPI app's POST /infer route sends this same
-    gRPC server's address to workers as the pipeline callback address,
-    since PipelineCallbackService is registered on it. Any manifest
-    already present in the top-level `manifests/` directory is
-    auto-registered into the ModelRegistry before the app is built.
+    Registers NodeService (heartbeats) and PipelineCallbackService
+    (results and load reports) on one authenticated gRPC server, and
+    builds a FastAPI app over the same registries. Manifests found in
+    the manifests directory are registered before the app is built.
 
     Parameters
     ----------
     port : int
-        The port to bind the gRPC server to.
+        The gRPC port. Zero binds an ephemeral port, reported through
+        the returned address.
     heartbeat_interval_s : float
-        Expected heartbeat interval in seconds.
+        Expected heartbeat interval.
     missed_threshold : int
-        Number of missed heartbeats before a node is marked unavailable.
+        Missed heartbeats before a node is marked unavailable.
     reaper_interval_s : float
         Seconds between reaper cycles.
     max_workers : int
-        Maximum number of gRPC handler threads.
+        gRPC handler threads.
     callback_host : str or None
-        Hostname or IP workers should use to reach this server's
-        PipelineCallbackService. Defaults to this machine's LAN-facing
-        IP address, auto-detected via ``_get_local_ip()``.
+        Address workers use to reach this server. Defaults to this
+        machine's LAN address.
+    http_settings : HttpSettings or None
+        HTTP limits.
+    manifests_dir : pathlib.Path or None
+        Directory of manifests to auto-register. Defaults to the
+        repository's manifests directory.
+    max_message_bytes : int
+        Largest gRPC message accepted or sent.
+    bind : str
+        Address the gRPC server binds to.
 
     Returns
     -------
-    tuple[grpc.Server, NodeRegistry, ModelRegistry, threading.Event, ResultStore, FastAPI]
-        The configured gRPC server (not yet started), the node registry,
-        the model registry, the reaper stop event, the pipeline result
-        store, and the FastAPI HTTP app (not yet running).
+    tuple
+        The gRPC server (not started), node registry, model registry,
+        reaper stop event, result store, FastAPI app and channel pool.
     """
     registry = NodeRegistry(
-        heartbeat_interval_s=heartbeat_interval_s,
-        missed_threshold=missed_threshold,
+        heartbeat_interval_s=heartbeat_interval_s, missed_threshold=missed_threshold
     )
     model_registry = ModelRegistry()
-    manifests_dir = Path(__file__).resolve().parent.parent / "manifests"
-    register_existing_manifests(model_registry, manifests_dir)
-    heartbeat_interval_ms = int(heartbeat_interval_s * 1000)
-    servicer = NodeServiceServicer(
-        registry, heartbeat_interval_ms=heartbeat_interval_ms
+    register_existing_manifests(
+        model_registry,
+        manifests_dir or Path(__file__).resolve().parent.parent / "manifests",
     )
-
+    servicer = NodeServiceServicer(
+        registry, heartbeat_interval_ms=int(heartbeat_interval_s * 1000)
+    )
     result_store = ResultStore()
     callback_servicer = PipelineCallbackServicer(result_store)
-
     server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=max_workers), options=_CHANNEL_OPTIONS
+        futures.ThreadPoolExecutor(
+            max_workers=max_workers, thread_name_prefix="pissm-rpc"
+        ),
+        options=server_options(max_message_bytes),
+        maximum_concurrent_rpcs=max_workers * 8,
     )
     nodes_pb2_grpc.add_NodeServiceServicer_to_server(servicer, server)
     inference_pb2_grpc.add_PipelineCallbackServiceServicer_to_server(
         callback_servicer, server
     )
-    server.add_insecure_port(f"[::]:{port}")
-
+    bound = server.add_insecure_port(f"{bind}:{port}")
     stop_event = threading.Event()
+    pool = ChannelPool(max_message_bytes)
+    callback_address = f"{callback_host or _get_local_ip()}:{bound}"
+    app = create_app(
+        registry, model_registry, result_store, callback_address, pool, http_settings
+    )
+    return server, registry, model_registry, stop_event, result_store, app, pool
 
-    callback_address = f"{callback_host or _get_local_ip()}:{port}"
-    app = create_app(registry, model_registry, result_store, callback_address)
 
-    return server, registry, model_registry, stop_event, result_store, app
+def build_parser() -> argparse.ArgumentParser:
+    """
+    Build the command line parser.
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        The parser.
+    """
+    parser = argparse.ArgumentParser(description="PiSSM Orchestrator")
+    parser.add_argument("--port", type=int, default=DEFAULT_GRPC_PORT, help="gRPC port")
+    parser.add_argument(
+        "--http-port", type=int, default=DEFAULT_HTTP_PORT, help="HTTP API port"
+    )
+    parser.add_argument("--http-host", default="0.0.0.0", help="HTTP bind address")
+    parser.add_argument("--bind", default="[::]", help="gRPC bind address")
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        default=DEFAULT_HEARTBEAT_INTERVAL_S,
+        help="Expected heartbeat interval in seconds",
+    )
+    parser.add_argument(
+        "--missed-threshold",
+        type=int,
+        default=DEFAULT_MISSED_HEARTBEATS_THRESHOLD,
+        help="Missed heartbeats before a node is marked unavailable",
+    )
+    parser.add_argument(
+        "--reaper-interval",
+        type=float,
+        default=DEFAULT_REAPER_INTERVAL_S,
+        help="Seconds between reaper cycles",
+    )
+    parser.add_argument(
+        "--callback-host",
+        default="",
+        help="Address workers use to reach this server (default: auto-detected LAN IP)",
+    )
+    parser.add_argument(
+        "--log-format",
+        choices=("text", "json"),
+        default="text",
+        help="Log format: text, or one JSON object per line",
+    )
+    parser.add_argument("--log-level", default="INFO", help="Logging level")
+    parser.add_argument(
+        "--cors-origin",
+        action="append",
+        default=None,
+        help="Allowed browser origin (repeatable). Default: local development origins",
+    )
+    parser.add_argument(
+        "--max-recoveries",
+        type=int,
+        default=1,
+        help="Times a generation may resume on the remaining nodes after a worker is lost",
+    )
+    parser.add_argument(
+        "--max-concurrent", type=int, default=4, help="Generations that may run at once"
+    )
+    parser.add_argument(
+        "--max-message-mb",
+        type=int,
+        default=DEFAULT_MAX_MESSAGE_BYTES // (1024 * 1024),
+        help="Largest gRPC message accepted",
+    )
+    parser.add_argument(
+        "--no-download",
+        action="store_true",
+        help="Refuse repo-id checkpoints and tokenizers (for air-gapped clusters)",
+    )
+    return parser
 
 
 def main():
     """
     Entry point for the orchestrator process.
 
-    Parses command-line arguments, starts the gRPC server and reaper
-    thread in the background, then runs the FastAPI HTTP API under
-    uvicorn as the main blocking call. uvicorn installs its own
-    SIGINT/SIGTERM handlers and shuts down gracefully on either; once
-    it returns, the gRPC server and reaper are stopped too.
+    Starts the gRPC server and reaper in the background, then runs the
+    HTTP API under uvicorn as the blocking call. Once uvicorn returns
+    after SIGINT or SIGTERM, the gRPC server and reaper stop too.
     """
-    parser = argparse.ArgumentParser(description="PiSSM Orchestrator")
-    parser.add_argument(
-        "--port",
-        type=int,
-        default=DEFAULT_GRPC_PORT,
-        help=f"gRPC server port (default: {DEFAULT_GRPC_PORT})",
-    )
-    parser.add_argument(
-        "--http-port",
-        type=int,
-        default=DEFAULT_HTTP_PORT,
-        help=f"HTTP API port for the TUI/WebUI (default: {DEFAULT_HTTP_PORT})",
-    )
-    parser.add_argument(
-        "--heartbeat-interval",
-        type=float,
-        default=DEFAULT_HEARTBEAT_INTERVAL_S,
-        help=f"Expected heartbeat interval in seconds (default: {DEFAULT_HEARTBEAT_INTERVAL_S})",
-    )
-    parser.add_argument(
-        "--missed-threshold",
-        type=int,
-        default=DEFAULT_MISSED_HEARTBEATS_THRESHOLD,
-        help=f"Missed heartbeats before marking unavailable (default: {DEFAULT_MISSED_HEARTBEATS_THRESHOLD})",
-    )
-    parser.add_argument(
-        "--reaper-interval",
-        type=float,
-        default=DEFAULT_REAPER_INTERVAL_S,
-        help=f"Seconds between reaper cycles (default: {DEFAULT_REAPER_INTERVAL_S})",
-    )
-    parser.add_argument(
-        "--callback-host",
-        default="",
-        help="Hostname or IP workers use to reach this server's pipeline "
-        "callback (default: auto-detected LAN IP)",
-    )
-    args = parser.parse_args()
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-5s [%(name)s] %(message)s",
+    args = build_parser().parse_args()
+    configure_logging(args.log_format, args.log_level)
+    settings = HttpSettings(
+        cors_origins=args.cors_origin or list(DEV_ORIGINS),
+        max_concurrent_generations=args.max_concurrent,
+        allow_download=not args.no_download,
+        max_recoveries=args.max_recoveries,
     )
 
-    server, registry, _model_registry, stop_event, _, app = create_server(
+    server, registry, _models, stop_event, _, app, pool = create_server(
         port=args.port,
         heartbeat_interval_s=args.heartbeat_interval,
         missed_threshold=args.missed_threshold,
         reaper_interval_s=args.reaper_interval,
         callback_host=args.callback_host or None,
+        http_settings=settings,
+        max_message_bytes=args.max_message_mb * 1024 * 1024,
+        bind=args.bind,
     )
-
     server.start()
     logger.info("Orchestrator gRPC server started on port %d", args.port)
     logger.info(
@@ -258,26 +310,31 @@ def main():
         args.missed_threshold,
         registry.timeout_s,
     )
-
-    reaper_thread = threading.Thread(
+    threading.Thread(
         target=run_reaper,
         args=(registry, args.reaper_interval, stop_event),
         daemon=True,
+    ).start()
+    logger.info(
+        "Orchestrator HTTP API starting on %s:%d", args.http_host, args.http_port
     )
-    reaper_thread.start()
-
-    logger.info("Orchestrator HTTP API starting on port %d", args.http_port)
+    # uvicorn re-raises the signal it handled once it has shut down, which
+    # would kill this process before the cleanup below. Leaving an ignoring
+    # handler installed makes that re-raise harmless.
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)
+    signal.signal(signal.SIGINT, lambda signum, frame: None)
     try:
         uvicorn.run(
             app,
-            host="0.0.0.0",
+            host=args.http_host,
             port=args.http_port,
             log_level="info",
             access_log=False,
         )
     finally:
         stop_event.set()
-        server.stop(grace=5)
+        server.stop(grace=5).wait()
+        pool.close()
         logger.info("Orchestrator stopped")
 
 

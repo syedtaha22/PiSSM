@@ -107,21 +107,25 @@ black .
 All public functions and classes must have docstrings. For non-trivial functions, include parameter descriptions and return values.
 
 ```python
-def load_shard(manifest_path: str, layer_range: tuple[int, int]) -> nn.Module:
+def estimate_shard_bytes(spec: ModelSpec, quant: str, layer_start: int, layer_end: int) -> int:
     """
-    Load a contiguous range of model layers from a checkpoint.
+    Estimate the memory a shard needs without loading it.
 
     Parameters
     ----------
-    manifest_path : str
-        Path to the model manifest YAML file.
-    layer_range : tuple[int, int]
-        Inclusive start and end layer indices to load.
+    spec : ModelSpec
+        The model specification.
+    quant : str
+        Weight storage format.
+    layer_start : int
+        First layer of the shard (inclusive).
+    layer_end : int
+        Last layer of the shard (exclusive).
 
     Returns
     -------
-    nn.Module
-        The loaded model shard ready for inference.
+    int
+        Estimated resident bytes.
     """
 ```
 
@@ -131,9 +135,67 @@ def load_shard(manifest_path: str, layer_range: tuple[int, int]) -> nn.Module:
 - Field names in `snake_case`
 - Keep service interfaces minimal - only expose what the orchestrator and workers require at the gRPC boundary
 
+### 5.3 C++ engine
+
+The engine in `engine/` is C++17 built with CMake. It exposes a plain C interface in
+`engine/include/pissm/pissm.h` and has no dependencies beyond the standard library and pthreads.
+
+```
+engine/
+  include/pissm/       public C interface (pissm.h)
+  include/pissm/core/      SIMD helpers, aligned memory, thread pool
+  include/pissm/quant/     formats, quantization, weight matrices, dot-product kernels
+  include/pissm/ops/       norms and elementwise operations
+  include/pissm/sampling/  token selection
+  include/pissm/model/     model, sessions, handle types
+  src/<module>/        implementations of the headers above
+  src/api/             C interface and start-up self-test
+  tests/           native tests, including the NEON emulation
+```
+
+- Document every class, function and parameter with `@brief`, `@param` and `@return` comments
+- Keep every kernel's result checked against a reference. Integer dot products have a plain
+  reference in `engine/include/pissm/quant/dot.hpp` and a test in `engine/tests/`, and layers are compared
+  with the PyTorch implementation in `tests/unit/test_engine.py`
+- A kernel that has an instruction-set specific version needs a generic version, and the NEON
+  and AVX2 versions should be written so that results do not depend on how many tokens share a
+  call
+- Do not allocate memory inside a forward pass
+- Own memory with RAII types and let no exception cross the C interface
+- Check every value that comes from outside the engine, such as token ids, positions and shapes,
+  and return a status code instead of reading out of range
+
 ---
 
-## 6. Best Practices
+### 5.4 Code layout
+
+```
+cluster/        gRPC channels, tensor wire format, result rendezvous, logging
+engine/         C++ inference engine (see 5.3)
+inference/      model specs, checkpoints, native bindings, quantized weight cache, runtime
+orchestrator/   node registry, dispatch, pipeline runner, gRPC server
+orchestrator/api/        HTTP application, request schemas, model lifecycle, generation
+orchestrator/api/routes/ routes for health, cluster and models, and generation
+proto/          protocol definitions
+worker/         worker daemon: service, loading, step execution, sessions, generation
+scripts/        benchmarks, load test, synthetic checkpoints
+tests/          unit and integration tests
+```
+
+## 6. Testing
+
+```bash
+make test-fast     # unit and in-process integration tests
+make test          # also starts separate processes
+make lint
+```
+
+New behaviour should come with tests. Changes to the engine should be benchmarked with `make bench`, and changes that touch
+the worker daemon, dispatch engine or gRPC layer should be run on Raspberry Pi hardware.
+
+---
+
+## 7. Best Practices
 
 | Area | Do | Avoid |
 |------|----|-------|
@@ -145,6 +207,6 @@ def load_shard(manifest_path: str, layer_range: tuple[int, int]) -> nn.Module:
 
 ---
 
-## 7. Reporting Issues
+## 8. Reporting Issues
 
 Open a GitHub issue with a clear description of the problem, reproduction steps, and the relevant environment: OS, Python version, and whether the issue occurs on a Pi or a development machine.

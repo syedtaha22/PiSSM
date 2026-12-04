@@ -1,7 +1,7 @@
 # Software Requirements Specification
 ## Distributed SSM Inference System on Raspberry Pi Cluster
 
-**Version:** 0.2  
+**Version:** 0.3  
 **Status:** Draft  
 
 ---
@@ -35,8 +35,9 @@ PiSSM does not handle model training. It is purely an inference platform.
 - Hardware: 6x Raspberry Pi 5B, 4 GB RAM each, 20 GB SD storage each
 - Network: Gigabit Ethernet (~125 MB/s inter-node bandwidth)
 - Inference only: no training, no gradient computation
+- No GPU: all computation runs on the CPU
 - User-facing interfaces: Textual TUI and React WebUI
-- Backend language: Python
+- Orchestration language: Python. Compute kernels: C, compiled on the device that runs them
 - Inter-node communication: gRPC with Protocol Buffers
 
 ---
@@ -75,11 +76,18 @@ flowchart TB
 
 PiSSM supports models conforming to the following architectures:
 
-- **Mamba** (primary): SSM with selective state spaces, based on the Gu & Dao 2023 formulation
+- **Mamba** (primary): SSM with selective state spaces, based on the Gu & Dao 2023 formulation,
+  including the Falcon-Mamba variant
 - **S4** (primary): Linear State Space Layers as described in Gu et al. 2021
-- **Transformer LLMs** (secondary): small models such as TinyLlama (1.1B) and Phi-2 (2.7B), subject to cluster memory availability
+- **Transformer LLMs** (secondary): the Llama family (Llama, Mistral, Qwen2, TinyLlama, SmolLM2)
+  with grouped-query attention, rotary embeddings and attention biases, subject to cluster memory
+  availability
 
-Support for a new architecture requires implementing one loader class internally. This is transparent to the user.
+A configuration that the engine cannot run exactly is rejected with an error that names the
+unsupported feature.
+
+Support for a new architecture requires implementing one engine kernel and one tensor mapping.
+This is transparent to the user.
 
 ### 2.3 Model Manifest
 
@@ -87,16 +95,18 @@ Users describe their model using a YAML manifest. The system reads this file to 
 
 ```yaml
 name: mamba-370m
-arch: mamba              # mamba | s4 | llm-transformer
-checkpoint: model.pt
-layers: 48
-hidden_dim: 1024
-state_dim: 16
-input_type: text         # text | timeseries | audio
-tokenizer: tokenizer.json  # required if input_type is text
+checkpoint: state-spaces/mamba-370m-hf   # repo id or local directory
+arch: mamba              # mamba | llm-transformer | auto (default)
+quant: q8                # f32 | f16 | q8 | q4 (default q8)
+max_context: 2048        # longest sequence a session may reach
+wire_dtype: f32          # f32 | f16, activations between nodes
+tokenizer: EleutherAI/gpt-neox-20b   # defaults to the checkpoint's tokenizer.json
+sha256:                  # optional, weight file digests
+  model.safetensors: 0123abcd...
 ```
 
-The user provides the manifest and checkpoint. The system handles everything else.
+The user provides the manifest and checkpoint. The architecture, layer count and dimensions are
+read from the checkpoint's config. The system handles everything else.
 
 ---
 
@@ -132,16 +142,16 @@ The user provides the manifest and checkpoint. The system handles everything els
 
 - **FR-DE-02:** The dispatch engine shall apply the following rules in order:
 
-  - **Rule 1 (Single node):** If `model_size_fp16 < 0.6 × min_available_ram`, assign to the least-loaded node. No sharding.
-  - **Rule 2 (Layer parallel, K nodes):** If the model fits across K nodes (K $\leq$ total live nodes), split layers into K contiguous groups. Assign one group per node. Execute as a pipeline: node i receives activations from node i-1.
-  - **Rule 3 (Quantized fallback):** If the model does not fit in fp16 but fits in int8, prompt the user to confirm quantized inference and reapply Rules 1-2 with halved size estimate.
+  - **Rule 1 (Single node):** If the quantized model, its session state and its scratch memory fit within 80 percent of the available RAM of the node with the most free memory, assign it to that node. No sharding.
+  - **Rule 2 (Layer parallel, K nodes):** Otherwise use the smallest K (K $\leq$ live nodes) for which the layers can be split into K contiguous groups that each fit their node, sized in proportion to node memory. Execute as a pipeline: node i receives activations from node i-1.
+  - **Rule 3 (Quantization):** The weight format is chosen in the manifest. When the model does not fit, the error states which lower-precision formats would.
   - **Rule 4 (Rejection):** If no valid dispatch exists, return a clear error stating required versus available cluster memory.
 
 - **FR-DE-03:** The dispatch decision and resulting topology shall be recorded and viewable by the user.
 
 - **FR-DE-04:** The topology shall be inspectable and manually overridable via `vim topology.yaml` (TUI) or the topology editor (WebUI).
 
-- **FR-DE-05:** The orchestrator shall compute shard assignments from a checkpoint's header/index metadata (tensor names, shapes, and source files). Each worker shall fetch only the weight data for the tensors its own assignment owns.
+- **FR-DE-05:** The orchestrator shall compute shard assignments from the model's configuration alone. Each worker shall read only the weight data for the tensors its own assignment owns.
 
 ### 3.4 Inference Execution
 
@@ -153,9 +163,25 @@ The user provides the manifest and checkpoint. The system handles everything els
 
 - **FR-IE-04:** Pipeline execution shall pass activations between worker nodes via gRPC. Each node processes its assigned shard and forwards output to the next.
 
-- **FR-IE-05:** The final node shall return the output to the orchestrator, which returns it to the user interface.
+- **FR-IE-05:** The final node shall sample the next token and return only its identifier to the first node, which streams the tokens to the orchestrator. The orchestrator returns text to the user interface.
 
 - **FR-IE-06:** Inference latency (end-to-end) and per-node execution time shall be recorded for every request.
+
+- **FR-IE-07:** A generation request shall accept sampling settings (temperature, top-k, top-p, min-p, repetition penalty, seed) and stop strings. A fixed seed shall make sampling repeatable.
+
+- **FR-IE-08:** The system shall serve several generations at the same time. Each generation shall hold its own state on every node, and that state shall be released when the generation ends, fails or is abandoned.
+
+- **FR-IE-09:** The result of a generation shall not depend on how its tokens are grouped into chunks or on which other generations share a forward pass.
+
+- **FR-IE-10:** The system shall offer an OpenAI-compatible interface for completions and chat, building chat prompts from the model's own chat template.
+
+- **FR-IE-11:** The first node shall run the token loop of a generation, so that no message to the orchestrator is needed per token.
+
+- **FR-IE-12:** The system shall be able to draft several tokens ahead from repeated text and verify them in one pass. The generated tokens shall be identical to those of decoding one token at a time, for every sampler.
+
+- **FR-IE-13:** A prompt that crosses several nodes shall be processed as chunks that move through the nodes concurrently.
+
+- **FR-IE-14:** A node shall be able to keep the state of a finished generation, so that a later prompt with the same prefix processes only the tokens after it. The result shall be identical to processing the whole prompt, and a node that lost the state shall cause the generation to start over without it.
 
 ### 3.5 Fault Tolerance
 
@@ -166,6 +192,14 @@ The user provides the manifest and checkpoint. The system handles everything els
 - **FR-FT-03:** The node registry shall be updated immediately upon failure detection. Subsequent requests will not be dispatched to the failed node.
 
 - **FR-FT-04:** Recovery of a failed node shall be automatic upon reconnection.
+
+### 3.5.1 Input validation and resource limits
+
+- **FR-SEC-01:** Every message field received from another node or a client shall be validated before use, including tensor shape, size and checksum, token identifiers, sampling parameters and layer ranges.
+
+- **FR-SEC-02:** Weights shall be read only from safetensors files whose headers are validated, and a manifest shall be able to pin a SHA-256 digest per weight file.
+
+- **FR-SEC-03:** A worker shall admit a shard only if its estimated memory fits the worker's memory budget, and shall bound sessions, context length and message size.
 
 ### 3.6 TUI (Textual)
 
@@ -225,6 +259,12 @@ The user provides the manifest and checkpoint. The system handles everything els
 
 - **NFR-06 (Scalability):** Orchestrator memory usage while dispatching a model shall not scale with that model's size - only with the number of tensors and workers involved. A model too large to fit in a single node's RAM shall still be dispatchable, provided each individual shard fits its assigned node.
 
+- **NFR-07 (Memory efficiency):** Weights shall be stored at no more than 1.1 bytes per parameter in the default format, and a worker shall not need a machine learning framework to run a model.
+
+- **NFR-08 (Resource safety):** A shard shall never be started in a way that exceeds the worker's memory budget, and a forward pass that produces a non-finite value shall be aborted without affecting other sessions.
+
+- **NFR-09 (Operability):** Each node shall expose liveness and readiness checks and metrics, shall drain in-flight work on shutdown, and shall reclaim idle sessions.
+
 ---
 
 ## 5. System Interfaces
@@ -239,13 +279,14 @@ The user provides the manifest and checkpoint. The system handles everything els
 gRPC with Protocol Buffers. Core service definitions:
 
 - `NodeService`: heartbeat, status reporting
-- `InferenceService`: load shard, run forward pass, return activations
+- `InferenceService`: load shard, run a pipeline step, stream a generation, end a session, report health
 - `RegistryService`: model registration, topology queries
 
 ### 5.3 External Interfaces
 
-- PyTorch: model loading and forward pass execution
-- Hugging Face tokenizers: text tokenization (where applicable)
+- Native inference engine (C++ with a C interface): quantized forward passes on CPU
+- Safetensors: weight files
+- Hugging Face tokenizers: text tokenization
 
 ---
 
@@ -268,13 +309,16 @@ TinyLlama/Phi-2 inference (subject to memory), int8 quantization, dynamic dispat
 ## 7. Out of Scope
 
 - Model training of any kind
-- Custom kernel implementation (potential Semester 2 research extension)
 - Multi-cluster or WAN deployment
 - Model fine-tuning or weight modification
-- Authentication or access control (single-user local network assumed)
+- Authentication, encryption and access control
 
 ---
 
 ## 8. Changelog
+
+- [2026-11-22] - Added FR-IE-11 to FR-IE-14 and restated FR-IE-05. Reason: the first node runs the token loop, drafts and verifies tokens, pipelines prefill and keeps prefix state.
+
+- [2026-11-21] - Added FR-IE-07 to FR-IE-10, FR-SEC-01 to FR-SEC-03 and NFR-07 to NFR-09, and restated FR-DE-02, FR-DE-05, FR-IE-05, the manifest format and the model support list. Reason: the engine runs transformers as well as state space models, quantizes weights, samples on the last node, and the cluster needs input validation and resource guarantees.
 
 - [2026-08-09] - Added FR-DE-05 (metadata-only shard planning) and NFR-06 (Scalability). Reason: formalizes the fix for two production bugs (orchestrator memory exhaustion and oversized gRPC messages during model load) as requirements, so they can't regress unnoticed.

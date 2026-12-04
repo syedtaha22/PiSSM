@@ -22,13 +22,14 @@ import logging
 import os
 import socket
 import statistics
+import sys
 import time
+from pathlib import Path
 
-import grpc
-from tqdm import tqdm
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from orchestrator.worker_client import _CHANNEL_OPTIONS, _MAX_MESSAGE_BYTES
-from proto.generated import inference_pb2, inference_pb2_grpc
+from cluster.channels import DEFAULT_MAX_MESSAGE_BYTES, ChannelPool
+from proto.generated import inference_pb2
 
 logger = logging.getLogger(__name__)
 
@@ -36,9 +37,9 @@ DEFAULT_RUNS = 10
 DEFAULT_WARMUP = 3
 CSV_PATH = "benchmarks/network_baseline.csv"
 
-# The largest size stays under _MAX_MESSAGE_BYTES rather than at it -
+# The largest size stays under DEFAULT_MAX_MESSAGE_BYTES rather than at it -
 # the PingRequest wrapping the payload adds a few bytes of protobuf
-# framing, so a payload of exactly _MAX_MESSAGE_BYTES would exceed the
+# framing, so a payload of exactly DEFAULT_MAX_MESSAGE_BYTES would exceed the
 # gRPC channel's configured max message size.
 PAYLOAD_SIZES = [
     0,
@@ -46,7 +47,7 @@ PAYLOAD_SIZES = [
     64 * 1024,
     1 * 1024 * 1024,
     16 * 1024 * 1024,
-    _MAX_MESSAGE_BYTES // 2,
+    DEFAULT_MAX_MESSAGE_BYTES // 2,
 ]
 
 CSV_COLUMNS = [
@@ -184,14 +185,15 @@ def main():
     )
 
     logger.info("Connecting to worker at %s...", args.worker)
-    channel = grpc.insecure_channel(args.worker, options=_CHANNEL_OPTIONS)
-    stub = inference_pb2_grpc.InferenceServiceStub(channel)
+    pool = ChannelPool()
+    stub = pool.inference(args.worker)
 
     results = []
     timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     hostname = socket.gethostname()
 
-    for payload_size in tqdm(PAYLOAD_SIZES, desc="payload sizes", unit="size"):
+    for payload_size in PAYLOAD_SIZES:
+        logger.info("Payload %s", format_bytes(payload_size))
         latencies = ping_worker(stub, payload_size, args.warmup, args.runs)
         stats = compute_stats(latencies)
 
@@ -213,7 +215,7 @@ def main():
             }
         )
 
-    channel.close()
+    pool.close()
 
     os.makedirs(os.path.dirname(args.output), exist_ok=True)
     with open(args.output, "w", newline="") as f:
